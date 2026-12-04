@@ -1,0 +1,2 @@
+# build output of the standalone Makefile (make BUILD=... moves it)
+/build/
