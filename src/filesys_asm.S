@@ -1,0 +1,84 @@
+/* ABI-preserving PC-FX BIOS filesystem dispatcher thunks.
+ *
+ * Both PC-FX and PC-FXGA expose the public dispatcher at 0xFFF5A000.  The
+ * dispatcher index is stable while private BIOS routines differ, so callers
+ * must use this entry point.  The BIOS uses its own gp; preserve the full V810
+ * callee-saved set before swapping it and restore the homebrew ABI on return.
+ */
+        .text
+        .align 2
+
+        .macro FILESYS_PROLOGUE
+        addi -48, sp, sp
+        st.w lp, 0[sp]
+        st.w gp, 4[sp]
+        st.w r20, 8[sp]
+        st.w r21, 12[sp]
+        st.w r22, 16[sp]
+        st.w r23, 20[sp]
+        st.w r24, 24[sp]
+        st.w r25, 28[sp]
+        st.w r26, 32[sp]
+        st.w r27, 36[sp]
+        st.w r28, 40[sp]
+        st.w r29, 44[sp]
+        .endm
+
+        .macro FILESYS_EPILOGUE
+        ld.w 44[sp], r29
+        ld.w 40[sp], r28
+        ld.w 36[sp], r27
+        ld.w 32[sp], r26
+        ld.w 28[sp], r25
+        ld.w 24[sp], r24
+        ld.w 20[sp], r23
+        ld.w 16[sp], r22
+        ld.w 12[sp], r21
+        ld.w 8[sp], r20
+        ld.w 4[sp], gp
+        ld.w 0[sp], lp
+        addi 48, sp, sp
+        jmp [lp]
+        .endm
+
+        .global _filesys_bios_call0
+_filesys_bios_call0:
+        FILESYS_PROLOGUE
+        mov r6, r10
+        movhi 32, r0, gp
+        movea -32768, gp, gp
+        jal 0xfff5a000
+        FILESYS_EPILOGUE
+
+        .global _filesys_bios_call1
+_filesys_bios_call1:
+        FILESYS_PROLOGUE
+        mov r6, r10
+        mov r7, r6
+        movhi 32, r0, gp
+        movea -32768, gp, gp
+        jal 0xfff5a000
+        FILESYS_EPILOGUE
+
+        .global _filesys_bios_call2
+_filesys_bios_call2:
+        FILESYS_PROLOGUE
+        mov r6, r10
+        mov r7, r6
+        mov r8, r7
+        movhi 32, r0, gp
+        movea -32768, gp, gp
+        jal 0xfff5a000
+        FILESYS_EPILOGUE
+
+        .global _filesys_bios_call3
+_filesys_bios_call3:
+        FILESYS_PROLOGUE
+        mov r6, r10
+        mov r7, r6
+        mov r8, r7
+        mov r9, r8
+        movhi 32, r0, gp
+        movea -32768, gp, gp
+        jal 0xfff5a000
+        FILESYS_EPILOGUE

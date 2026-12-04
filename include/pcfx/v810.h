@@ -1,0 +1,264 @@
+/*
+        libpcfx -- A set of libraries for controlling the NEC PC-FX
+                   Based on liberis by Alex Marshall
+
+Copyright (C) 2011              Alex Marshall "trap15" <trap15@raidenii.net>
+      and (C) 2024              Dave Shadoff <GitHub user: dshadoff>
+
+# This code is licensed to you under the terms of the MIT license;
+# see file LICENSE or http://www.opensource.org/licenses/mit-license.php
+*/
+
+/*
+ *  Functions to handle V810 specific functionality.
+ *
+ *  Exposes functions for cache control, IRQ handling, and port usage.
+ */
+
+#ifndef _LIBPCFX_V810_H_
+#define _LIBPCFX_V810_H_
+
+#include <pcfx/types.h>
+
+/* Cache functions */
+
+/*  Enable V810 cache.
+ */
+void cache_enable(void);
+
+/*  Disable V810 cache.
+ */
+void cache_disable(void);
+
+/*  Clear select entries in the V810 cache.
+ *
+ * entry = The first entry in the cache to clear. (0 ~ 127)
+ * count = The number of entries to clear from the cache. (1 ~ 128)
+ */
+void cache_clear(int entry, int count);
+
+/* Must be aligned to 256 byte boundary */
+/* Dump the V810 cache.
+ *
+ * dumpaddr The memory to dump the cache into. Must be 256 byte aligned.
+ */
+void cache_dump(void* dumpaddr);
+
+/*  Restore the V810 cache.
+ *
+ * Restores the V810 cache from a dump made with cache_dump().
+ *
+ * restaddr = The memory to restore the cache from. Must be 256 byte
+ *                 aligned.
+ */
+void cache_restore(void* restaddr);
+
+/*****************/
+/* IRQ functions */
+/*****************/
+
+/* Enable V810 IRQs (clear PSW.ID).
+ *
+ * Returns 1 if IRQs were disabled before, 0 if they were enabled. Pass this
+ * to irq_restore() to restore the old IRQ status.
+ */
+int irq_enable(void);
+
+/*! \brief Disable V810 IRQs (set PSW.ID).
+ *
+ * Only PSW.ID changes; the interrupt level (irq_set_level()) and the other
+ * PSW bits are kept.
+ *
+ * \return 1 if IRQs were already disabled, 0 if they were enabled. Pass this
+ *         to irq_restore() to restore the old IRQ status, which makes
+ *         critical sections nest:
+ * \code
+ *   int irq = irq_disable();
+ *   ... KING select/data pairs ...
+ *   irq_restore(irq);
+ * \endcode
+ * \sa irq_enable(), irq_restore()
+ */
+int irq_disable(void);
+
+/*! \brief Restore V810 IRQs.
+ *
+ * \param disabled Nonzero leaves IRQs disabled, 0 enables them (note: the
+ *                 opposite of an "on" flag). Pass the value irq_disable() or
+ *                 irq_enable() returned. Only PSW.ID changes.
+ * \sa irq_enable(), irq_disable()
+ */
+void irq_restore(int disabled);
+
+/*! \brief Set minimum V810 maskable interrupt level.
+ *
+ * Sets the minimum interrupt level that will be accepted by the interrupt
+ * handling in the V810. Any interrupts with a level below this will not be
+ * acknowledged.
+ * \param lv Minimum V810 maskable interrupt level. (0 ~ 15)
+ * \sa irq_get_level()
+ */
+void irq_set_level(int lv);
+
+/*! \brief Set interrupt masking.
+ *
+ * Sets the interrupt masking for the interrupt levels 8 ~ 15.
+ * \param mask The mask on levels. bit0 is level 15, bit 7 is level 8, etc.
+ * \sa irq_get_mask()
+ */
+void irq_set_mask(int mask);
+
+/*! \brief Set priorities for each interrupt level.
+ *
+ * Sets interrupt priorities for interrupt levels 8 ~ 15.
+ * \param prio The priority for levels. Each level gets 3 bits, with bit0~2
+ *             being level 15, and bit29~31 is level 8.
+ * \sa irq_get_priority()
+ */
+void irq_set_priority(u32 prio);
+
+/*! \brief Get minimum/current V810 maskable interrupt level.
+ *
+ * Gets the current/minimum (they're the same here) maskable interrupt level.
+ * \return Current/minimum maskable interrupt level.
+ * \sa irq_set_level()
+ */
+int irq_get_level(void);
+
+/*! \brief Get interrupt masking.
+ *
+ * Gets the interrupt masking for the interrupt levels 8 ~ 15.
+ * \return The mask on levels. bit0 is level 8, bit 7 is level 15, etc.
+ * \sa irq_set_mask()
+ */
+u16 irq_get_mask(void);
+
+/*! \brief Get priorities for each interrupt level.
+ *
+ * Gets interrupt priorities for interrupt levels 8 ~ 15.
+ * \return The priority for levels. Each level gets 3 bits, with bit0~2 being
+ *         level 15, and bit29~31 is level 8.
+ * \sa irq_set_priority()
+ */
+u32 irq_get_priority(void);
+
+/*! \brief Set an IRQ handler.
+ *
+ * Sets a handler for a specific IRQ level.
+ * \param level The level that this handler will correspond to.
+ * \param fn The handler that will be run when an interrupt with the correct
+ *           level is signaled.
+ */
+void irq_set_handler(int level, void (*fn)(void));
+
+/*! \brief Sets mask to add allowing a single level.
+ *
+ */
+void irq_level_enable(int level);
+
+/*! \brief Sets mask to remove allowing a single level.
+ *
+ */
+void irq_level_disable(int level);
+
+/*! \brief Set an IRQ handler. This one is not wrapped, and as such must be
+ * written in assembly.
+ *
+ * Sets a handler for a specific IRQ level.
+ * \param level The level that this handler will correspond to.
+ * \param fn The handler that will be run when an interrupt with the correct
+ *           level is signaled.
+ */
+void irq_set_raw_handler(int level, void (*fn)(void));
+
+
+/* Port functions */
+
+/*! \brief Output 32bit data.
+ *
+ * \param port Port to output to.
+ * \param data Data to be output through the port.
+ * \sa out16(), out8()
+ */
+void out32(u32 port, u32 data);
+/*! \brief Output 16bit data.
+ *
+ * \param port Port to output to.
+ * \param data Data to be output through the port.
+ * \sa out32(), out8()
+ */
+void out16(u32 port, u16 data);
+/*! \brief Output 8bit data.
+ *
+ * \param port Port to output to.
+ * \param data Data to be output through the port.
+ * \sa out32(), out16()
+ */
+void out8(u32 port, u8 data);
+/*! \brief Input 32bit data.
+ *
+ * \param port Port to input from.
+ * \return Data input from the port.
+ * \sa in16(), in8()
+ */
+u32 in32(u32 port);
+/*! \brief Input 16bit data.
+ *
+ * \param port Port to input from.
+ * \return Data input from the port.
+ * \sa in32(), in8()
+ */
+u16 in16(u32 port);
+/*! \brief Input 8bit data.
+ *
+ * \param port Port to input from.
+ * \return Data input from the port.
+ * \sa in32(), in16()
+ */
+u8 in8(u32 port);
+
+/*! \brief Nullsub conveniently statically located at 0x8004.
+ *
+ * Not void parameters, so that you can pass in whatever debug info you want.
+ */
+void dbgbreak();
+
+#if !defined(GAMEFX_NO_INLINE) && !defined(__ASSEMBLER__)
+/* libgamefx: inline versions (a call costs the jal and the jmp, and the caller saves every register a call may change). PSW bit 12 is ID. */
+static inline int gfx_irq_disable(void) {
+	unsigned p, t;
+	__asm__ volatile ("stsr psw, %0\n\tori 0x1000, %0, %1\n\tldsr %1, psw" : "=&r"(p), "=r"(t) : : "memory");
+	return (int)((p >> 12) & 1u);
+}
+static inline int gfx_irq_enable(void) {
+	unsigned p, t;
+	__asm__ volatile ("stsr psw, %0\n\tmovea -4097, r0, %1\n\tand %0, %1\n\tldsr %1, psw" : "=&r"(p), "=&r"(t) : : "memory");
+	return (int)((p >> 12) & 1u);
+}
+static inline void gfx_irq_restore(int disabled) {
+	unsigned p;
+	__asm__ volatile ("stsr psw, %0" : "=r"(p));
+	p = (p & ~0x1000u) | (disabled ? 0x1000u : 0u);
+	__asm__ volatile ("ldsr %0, psw" : : "r"(p) : "memory");
+}
+static inline void gfx_irq_set_mask(int mask) { __asm__ volatile ("out.h %0, 0xE40[r0]" : : "r"(mask) : "memory"); }
+static inline void gfx_out32(u32 port, u32 data) { __asm__ volatile ("out.w %1, 0[%0]" : : "r"(port), "r"(data) : "memory"); }
+static inline void gfx_out16(u32 port, u16 data) { __asm__ volatile ("out.h %1, 0[%0]" : : "r"(port), "r"((u32)data) : "memory"); }
+static inline void gfx_out8(u32 port, u8 data) { __asm__ volatile ("out.b %1, 0[%0]" : : "r"(port), "r"((u32)data) : "memory"); }
+static inline u32 gfx_in32(u32 port) { u32 v; __asm__ volatile ("in.w 0[%1], %0" : "=r"(v) : "r"(port) : "memory"); return v; }
+static inline u16 gfx_in16(u32 port) { u32 v; __asm__ volatile ("in.h 0[%1], %0" : "=r"(v) : "r"(port) : "memory"); return (u16)v; }
+static inline u8 gfx_in8(u32 port) { u32 v; __asm__ volatile ("in.b 0[%1], %0" : "=r"(v) : "r"(port) : "memory"); return (u8)v; }
+#define irq_disable gfx_irq_disable
+#define irq_enable gfx_irq_enable
+#define irq_restore gfx_irq_restore
+#define irq_set_mask gfx_irq_set_mask
+#define out32 gfx_out32
+#define out16 gfx_out16
+#define out8 gfx_out8
+#define in32 gfx_in32
+#define in16 gfx_in16
+#define in8 gfx_in8
+#endif
+
+#endif
+
