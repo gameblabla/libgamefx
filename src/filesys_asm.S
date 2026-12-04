@@ -5,6 +5,10 @@
  * must use this entry point.  The BIOS uses its own gp; preserve the full V810
  * callee-saved set before swapping it and restore the homebrew ABI on return.
  */
+        /* __filesys_bios_entry (0xFFF5A000) is defined by ldscripts/v810.x, so
+         * GNU as and LLVM's assembler both emit a PC-relative jal relocation
+         * that the linker resolves; neither accepts a literal jal target. */
+
         .text
         .align 2
 
@@ -47,7 +51,7 @@ _filesys_bios_call0:
         mov r6, r10
         movhi 32, r0, gp
         movea -32768, gp, gp
-        jal 0xfff5a000
+        jal __filesys_bios_entry
         FILESYS_EPILOGUE
 
         .global _filesys_bios_call1
@@ -57,7 +61,7 @@ _filesys_bios_call1:
         mov r7, r6
         movhi 32, r0, gp
         movea -32768, gp, gp
-        jal 0xfff5a000
+        jal __filesys_bios_entry
         FILESYS_EPILOGUE
 
         .global _filesys_bios_call2
@@ -68,7 +72,7 @@ _filesys_bios_call2:
         mov r8, r7
         movhi 32, r0, gp
         movea -32768, gp, gp
-        jal 0xfff5a000
+        jal __filesys_bios_entry
         FILESYS_EPILOGUE
 
         .global _filesys_bios_call3
@@ -80,5 +84,5 @@ _filesys_bios_call3:
         mov r9, r8
         movhi 32, r0, gp
         movea -32768, gp, gp
-        jal 0xfff5a000
+        jal __filesys_bios_entry
         FILESYS_EPILOGUE

@@ -45,7 +45,10 @@ Copyright (C) 2016-2022         John Brandwood <john@telzey.com>
                 .global _jmp_r1
                 .global __main
 
-_start:         br      __main
+                /* Branch to local labels: a global target makes LLVM's
+                   assembler widen br into a relocated jr, which would
+                   move the fixed $80xx entry points below.  */
+_start:         br      .L_main
                 nop
 
 
@@ -61,16 +64,18 @@ _dbgbreak:      jmp     [lp]
   void dbgfatal (void)       pc-fx location $8008
  *************************************************/
 
-_dbgfatal:      halt
-                br      _dbgfatal
+_dbgfatal:
+.L_dbgfatal:    halt
+                br      .L_dbgfatal
 
 
 /*************************************************
   void dbgstack (void)       pc-fx location $800C
  *************************************************/
 
-_dbgstack:      halt
-                br      _dbgstack
+_dbgstack:
+.L_dbgstack:    halt
+                br      .L_dbgstack
 
 
 /*************************************************
@@ -88,7 +93,8 @@ _jmp_r1:        jmp     [r1]
                 .global __exit
                 .type   __exit,@function
 
-__exit:         jr      __exit   /* infinite loop at end of program */
+__exit:
+.L_exit:        jr      .L_exit   /* infinite loop at end of program */
 
 /* __exit:         trap    30    ** formerly in place; */
                                  /* not sure why it was originally used */
@@ -105,7 +111,7 @@ __exit:         jr      __exit   /* infinite loop at end of program */
                 .type   _exit,@function
 
                 /* jump to _exit */
-_exit:          jr      __exit
+_exit:          jr      .L_exit
 
                 .size   _exit, .-_exit
 
@@ -119,7 +125,8 @@ _exit:          jr      __exit
 
                 /* initialize registers */
                 /* preserve current sp if __stack == 0 */
-__main:         movhi   hi(__stack),r0,r1
+__main:
+.L_main:        movhi   hi(__stack),r0,r1
                 movea   lo(__stack),r1,r1
                 cmp     0,r1
                 be      .L_skip_sp
