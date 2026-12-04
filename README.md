@@ -13,6 +13,10 @@ builds against it unchanged.
 `make -C pcfx` builds it into `build/pcfx/libgamefx/libgamefx.a` and links every program with it (`-lgamefx`). The `.S` files
 are assembled by `v810-as`.
 
+On its own, outside the game tree: `make` here builds `build/libgamefx.a` and `build/crt0.o`. `make -f /path/to/libgamefx/Makefile BUILD=/some/dir`
+builds from anywhere, into any directory. It needs the GNU V810 toolchain (v810-gcc, v810-as, v810-ar): `V810_GCC` names its install, default
+`/opt/v810-gcc`. `make clean` removes the outputs.
+
 The programs start with `src/crt0.S` (`build/pcfx/libgamefx/crt0.o`). The KRAM lab and the hardware test disc stay on upstream libpcfx: their
 results are pinned to console captures of those builds.
 
