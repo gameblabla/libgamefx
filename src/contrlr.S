@@ -16,8 +16,13 @@ and       (C) 2024              Dave Shadoff  <GitHub ID: dshadoff>
 
 	.global	_contrlr_pad_values
 
+/* The table is written with st.w, so it lives word-aligned in .bss, not in .text: this object's .text had alignment 1, and a
+ * trained code layout (pcfx/ld/layout_*.ld) placed it at 2 mod 4. The V810 drops an address's low bits, so contrlr_pad_init's
+ * st.w then zeroed the last halfword of the function linked before it (FE_game 2026-12-09: chapter 6 black, a jr turned wild). */
+	.section .bss
+	.balign	4
 _contrlr_pad_values:
-	.word	0  /* port 0, pad 0 */
+	.space	4  /* port 0, pad 0 */
 /*	.word	0  *//* port 0, pad 1  - For FUTURE USE*/
 /*	.word	0  *//* port 0, pad 2 */
 /*	.word	0  *//* port 0, pad 3 */
@@ -25,7 +30,7 @@ _contrlr_pad_values:
 /*	.word	0  *//* port 0, pad 5 (unused) */
 /*	.word	0  *//* port 0, pad 6 (unused) */
 /*	.word	0  *//* port 0, pad 7 (unused) */
-	.word	0  /* port 1, pad 0 */
+	.space	4  /* port 1, pad 0 */
 /*	.word	0  *//* port 1, pad 1  - For FUTURE USE*/
 /*	.word	0  *//* port 1, pad 2 */
 /*	.word	0  *//* port 1, pad 3 */
@@ -34,6 +39,8 @@ _contrlr_pad_values:
 /*	.word	0  *//* port 1, pad 6 (unused) */
 /*	.word	0  *//* port 1, pad 7 (unused) */
 
+	.text
+	.balign	2
 /*----------------------------------*
  * void contrlr_pad_init (int port) *
  *                                  *

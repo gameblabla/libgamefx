@@ -94,19 +94,24 @@ Copyright (C) 2011              Alex Marshall "trap15" <trap15@raidenii.net>
 	.global	_vdc_spr_get_pattern
 
 
-vdc_last_vdcnum:
-	.hword	0
-vdc_last_spr:
-	.hword	0
-
+/* The sprite state is written (st.w, st.h), so it lives aligned in .bss, not in .text: this object's .text had alignment 1, and a
+ * trained code layout may place it at any offset (contrlr.S: a misaligned st.w zeroed code before it). */
+	.section .bss
+	.balign	4
 vdc_curr_vdcport:   /* hardware port of current sprite-related operation */
-	.word	0
+	.space	4
+vdc_last_vdcnum:
+	.space	2
+vdc_last_spr:
+	.space	2
 vdc_curr_spr_addr:  /* Address in VRAM of the current sprite entry in SATB */
-	.hword	0
-
+	.space	2
 satb_base:
-	.hword  0   /* SATB location on VDC 0 */
-	.hword  0   /* SATB location on VDC 1 */
+	.space	2   /* SATB location on VDC 0 */
+	.space	2   /* SATB location on VDC 1 */
+
+	.text
+	.balign	4
 
 
 regtable_5MHz:
