@@ -18,13 +18,22 @@ Copyright (C) 2011              Alex Marshall "trap15" <trap15@raidenii.net>
 
 #include <pcfx/types.h>
 
-/* Number of vertical lines to display.
+/* Scan mode: HuC6261 control register R00 bits 1..0 (DCC).
+ *
+ * Mode 3 was TETSU_LINES_UNKNOWN. The Hudson HuC6261 manual (C6261.WRI 2.6.3,
+ * "interlace + 1/2dot shift") names it: interlace, with the pixels of every
+ * other scanline moved half a dot sideways, and the picture's edges masked so
+ * 255.5 dots show. Which scanlines move (one field, alternate lines of each
+ * field, or both) is drawn ambiguously in the manual and has not been
+ * measured on a console: the hwtest4 disc's DOT SHIFT page (FE_game
+ * docs/PCFX-HWTEST4.md) has the patterns that tell. pcfxemu does not emulate
+ * the shift: there mode 3 looks exactly like mode 2.
  */
 typedef enum {
-	TETSU_LINES_263        = 0, /* 263 lines. A little flickery, but less cross-talk. */
-	TETSU_LINES_262        = 1, /* 262 lines. No flicker, but lots of cross-talk. */
-	TETSU_LINES_INTERLACED = 2, /* Interlaced. Very flickery. */
-	TETSU_LINES_UNKNOWN    = 3, /* Interlaced + 1/2dot shift?. Flickery^2 */
+	TETSU_LINES_263                = 0, /* 263 lines. A little flickery, but less cross-talk. */
+	TETSU_LINES_262                = 1, /* 262 lines. No flicker, but lots of cross-talk. */
+	TETSU_LINES_INTERLACED         = 2, /* Interlaced (480i): the even field half a line above the odd one. */
+	TETSU_LINES_INTERLACED_HALFDOT = 3, /* Interlaced + 1/2-dot shift on alternate scanlines (manual 2.6.3). */
 } tetsu_lines;
 
 /* Dot clock. Determines screen width.

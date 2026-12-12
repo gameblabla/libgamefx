@@ -225,21 +225,25 @@ void dbgbreak();
 
 #if !defined(GAMEFX_NO_INLINE) && !defined(__ASSEMBLER__)
 /* libgamefx: inline versions (a call costs the jal and the jmp, and the caller saves every register a call may change). PSW bit 12 is ID. */
+/* LDSR PSW also rewrites the condition flags (Z, S, OV, CY). Each helper reads PSW, edits ID and writes it back in ONE asm statement, so the
+ * flags it writes are the ones it read: a compare the compiler placed before the helper still holds after it. gfx_irq_restore used two
+ * statements, and clang put a compare between them (hwtest4 rd_dma: "stsr; cmp 0, r23; ldsr; be": the "be" tested the flags from before the
+ * cmp). The V810 LLVM ignores a "cc" clobber (it kept that order with one), so the single statement is what makes these safe; "cc" stays
+ * for compilers that honour it. */
 static inline int gfx_irq_disable(void) {
 	unsigned p, t;
-	__asm__ volatile ("stsr psw, %0\n\tori 0x1000, %0, %1\n\tldsr %1, psw" : "=&r"(p), "=r"(t) : : "memory");
+	__asm__ volatile ("stsr psw, %0\n\tori 0x1000, %0, %1\n\tldsr %1, psw" : "=&r"(p), "=r"(t) : : "cc", "memory");
 	return (int)((p >> 12) & 1u);
 }
 static inline int gfx_irq_enable(void) {
 	unsigned p, t;
-	__asm__ volatile ("stsr psw, %0\n\tmovea -4097, r0, %1\n\tand %0, %1\n\tldsr %1, psw" : "=&r"(p), "=&r"(t) : : "memory");
+	__asm__ volatile ("stsr psw, %0\n\tmovea -4097, r0, %1\n\tand %0, %1\n\tldsr %1, psw" : "=&r"(p), "=&r"(t) : : "cc", "memory");
 	return (int)((p >> 12) & 1u);
 }
 static inline void gfx_irq_restore(int disabled) {
-	unsigned p;
-	__asm__ volatile ("stsr psw, %0" : "=r"(p));
-	p = (p & ~0x1000u) | (disabled ? 0x1000u : 0u);
-	__asm__ volatile ("ldsr %0, psw" : : "r"(p) : "memory");
+	unsigned p, m;
+	__asm__ volatile ("stsr psw, %0\n\tmovea -4097, r0, %1\n\tand %1, %0\n\tor %2, %0\n\tldsr %0, psw"
+	                  : "=&r"(p), "=&r"(m) : "r"(disabled ? 0x1000u : 0u) : "cc", "memory");
 }
 static inline void gfx_irq_set_mask(int mask) { __asm__ volatile ("out.h %0, 0xE40[r0]" : : "r"(mask) : "memory"); }
 static inline void gfx_out32(u32 port, u32 data) { __asm__ volatile ("out.w %1, 0[%0]" : : "r"(port), "r"(data) : "memory"); }
