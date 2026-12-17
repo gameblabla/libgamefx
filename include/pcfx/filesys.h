@@ -49,6 +49,14 @@ Copyright (C) 2026
 int filesys_init(void *heap, u32 heap_size);
 int filesys_format(const char *path);
 int filesys_mkdir(const char *path);
+/* Free bytes on the volume holding `path` (e.g. FILESYS_PATH_EXTERNAL), and
+ * its allocation unit in bytes (BIOS calls 5 and 6).  Both check the medium
+ * first: negative when it is missing or unformatted (-29), -19 when nothing
+ * is mounted there.  A file of n bytes takes n rounded up to whole units.
+ * BIOS v1.01 doubles both values on a volume with 128 sectors per cluster;
+ * the BIOS's own formats never use that. */
+int filesys_diskfree(const char *path);
+int filesys_getblocks(const char *path);
 int filesys_remove(const char *path);
 int filesys_open(const char *path, u32 flags);
 int filesys_read(int fd, void *dst, u32 len);

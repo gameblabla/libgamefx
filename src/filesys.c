@@ -4,6 +4,8 @@
 /* Public dispatcher indices supplied by both retail PC-FX and PC-FXGA BIOSes. */
 #define FSYS_INIT   0
 #define FSYS_FORMAT 4
+#define FSYS_DISKFREE 5
+#define FSYS_GETBLOCKS 6
 #define FSYS_OPEN   7
 #define FSYS_READ   8
 #define FSYS_WRITE  9
@@ -29,6 +31,18 @@ int filesys_format(const char *path)
     static const char ok[] = "FILESYS_FORMAT_OK";
     if (!path) return -1;
     return filesys_bios_call2(FSYS_FORMAT, (u32)path, (u32)ok);
+}
+
+int filesys_diskfree(const char *path)
+{
+    if (!path) return -1;
+    return filesys_bios_call1(FSYS_DISKFREE, (u32)path);
+}
+
+int filesys_getblocks(const char *path)
+{
+    if (!path) return -1;
+    return filesys_bios_call1(FSYS_GETBLOCKS, (u32)path);
 }
 
 int filesys_mkdir(const char *path)
