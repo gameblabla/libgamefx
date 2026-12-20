@@ -184,10 +184,24 @@ scsiptrs:		/* a set of pointers to the current location within ieach phase-speci
 
 /*------------------------------------------*
  * void scsi_reset(void)                    *
+ *                                          *
+ * Runs with V810 interrupts off (PSW.ID),  *
+ * then restores the caller's PSW.          *
  *------------------------------------------*/
 
+/* A console's KING raises the SCSI interrupt for a bus reset and keeps it
+ * raised while RST is held: reading REG.07 does not clear it until RST is
+ * let go. With the KING interrupt unmasked, a handler would run again and
+ * again and never return here to release RST (the drive stays in reset:
+ * black screen, drive light off). So the reset runs with interrupts off,
+ * and REG.07 is read once after RST is released, to clear the interrupt
+ * the reset raised before the caller's PSW (and its interrupts) is back. */
 _scsi_reset:
 _eris_scsi_reset:
+	stsr	PSW, r13			/* the caller's PSW */
+	movea	0x1000, r0, r14
+	or	r13, r14
+	ldsr	r14, PSW			/* PSW.ID: interrupts off */
 /*	movea	0x1000, r0, r10  */
 	movea	0x0400, r0, r10
 	mov	1, r11
@@ -206,6 +220,10 @@ _eris_scsi_reset:
 	out.h	r11, 0x600[r0]			/* select KING reg 1 */
 	out.h	r0, 0x604[r0]			/* deassert lines */
 /*	movscsireg_v    INITCMD_DEASSERT, SCSIREG_INITCMD, r16 */
+	movea	7, r0, r11
+	out.h	r11, 0x600[r0]			/* select KING reg 7 */
+	in.h	0x604[r0], r12			/* read: clears the bus-reset IRQ */
+	ldsr	r13, PSW			/* the caller's PSW, interrupts as they were */
 	jmp	[lp]
 
 
