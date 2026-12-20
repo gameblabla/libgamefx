@@ -475,10 +475,15 @@ _eris_scsi_status:
 	bne	3b
 	br	.Lst_fail_early			/* timeout before status byte */
 3:
+	in.h	0x602[r0], r11
+	andi	0x7E, r11, r11
+	movea	0x6C, r0, r12			/* BSY REQ C/D I/O: STATUS */
+	cmp	r12, r11
+	bne	.Lst_fail_early
 	out.h	r0, 0x600[r0]
 	in.h	0x604[r0], r10			/* read DATA lines */
 /* 	getscsireg     SCSIREG_DATA, r10, r16     */
-	andi	0xFFFE, r10, r10		/* WHY remove the lowest bit !??? */
+	andi	0xFF, r10, r10			/* complete target status byte */
 
 	movea	0x10, r0, r14
 	out.h	r13, 0x600[r0]			/* select KING reg 1 */
@@ -492,7 +497,7 @@ _eris_scsi_status:
 	be	3f
 	add	-1, r16
 	bne	3b
-	br	.Lst_fail_late			/* timeout; status byte already in r10 */
+	br	.Lst_fail_late			/* incomplete handshake */
 3:
 	out.h	r13, 0x600[r0]			/* select KING reg 1 */
 	out.h	r0, 0x604[r0]			/* de-assert ACK */
@@ -510,7 +515,17 @@ _eris_scsi_status:
 	br	.Lst_fail_late			/* timeout before message byte */
 3:
 	out.h	r13, 0x600[r0]			/* select KING reg 1 */
-	out.h	r14, 0x604[r0]			/* assert ACK without grabbing data */
+	/* SCDEV 2.3: only MESSAGE IN / COMMAND COMPLETE (00h) is supported. */
+	in.h	0x602[r0], r11
+	andi	0x7E, r11, r11
+	movea	0x7C, r0, r12
+	cmp	r12, r11
+	bne	.Lst_fail_late
+	out.h	r0, 0x600[r0]
+	in.h	0x604[r0], r12
+	andi	0xFF, r12, r12
+	out.h	r13, 0x600[r0]
+	out.h	r14, 0x604[r0]			/* ACK message */
 /*	movscsireg_v	INITCMD_ASSERT_ACK, SCSIREG_INITCMD, r16 */
 
 	movw	TIMEOUT_LOOP, r16
@@ -525,25 +540,25 @@ _eris_scsi_status:
 	out.h	r13, 0x600[r0]			/* select KING reg 1 */
 	out.h	r0, 0x604[r0]			/* deassert all lines */
 /*	movscsireg_v	INITCMD_DEASSERT, SCSIREG_INITCMD, r16 */
+	cmp	0, r12
+	bne	.Lst_fail_late
+	movw	TIMEOUT_LOOP, r16
+3:	in.h	0x602[r0], r11
+	andi	0x42, r11, r11			/* BSY | SEL */
+	be	2f
+	add	-1, r16
+	bne	3b
+	br	.Lst_fail_late
 2:
 	mov	r15, lp
 	jmp	[lp]
 
-	/* Handshake wedged before the status byte could be read: clean the
-	 * initiator lines up and return the distinct code -6 ("status phase
-	 * hung") so callers can tell this from a real status byte. */
+	/* An incomplete status/message handshake invalidates even a GOOD byte. */
 .Lst_fail_early:
-	out.h	r13, 0x600[r0]			/* select KING reg 1 */
-	out.h	r0, 0x604[r0]			/* deassert all lines */
-	mov	-6, r10
-	mov	r15, lp
-	jmp	[lp]
-
-	/* Handshake wedged after the status byte was captured: clean up and
-	 * return the captured status — it is still meaningful. */
 .Lst_fail_late:
-	out.h	r13, 0x600[r0]			/* select KING reg 1 */
-	out.h	r0, 0x604[r0]			/* deassert all lines */
+	out.h	r13, 0x600[r0]
+	out.h	r0, 0x604[r0]
+	mov	-6, r10
 	mov	r15, lp
 	jmp	[lp]
 
@@ -1023,15 +1038,16 @@ _eris_scsi_command:
 	 * the drive takes a while to let go of BSY on a console (pcfxemu: at once). A selection started inside that tail
 	 * saw the old BSY as the answer, dropped SEL, then met BUS FREE and failed: the SCSI test disc's B08 (eris_cd_read
 	 * 2 KB x32, back to back) failed on a console, while every test whose commands wait for BUS FREE passed.
-	 * (liberis had this wait commented out; libpcfx's scsi_command returns ERR_BUS_BUSY instead.) On a timeout the
-	 * selection goes ahead as before. */
+	 * (liberis had this wait commented out; libpcfx's scsi_command returns ERR_BUS_BUSY instead.) Never select on top of a pending reply. */
 	movw	TIMEOUT_LOOP, r16
 1:	in.h	0x602[r0], r11
 	andi	0x42, r11, r11			/* BSY | SEL */
 	be	2f
 	add	-1, r16
 	bne	1b
-	br	3f
+	movw	ERR_BUS_BUSY, r10
+	mov	r15, lp
+	jmp	[lp]
 2:	delay_2800ns				/* bus free + bus settle delay before arbitration */
 3:
 	mov	0, r14				/* r14 = 0    */
@@ -1106,12 +1122,10 @@ _eris_scsi_command:
 	br	2f				/* jump ahead so you can jump back at command phase*/
 1:
 	mov	1, r10
-	mov	r0, r11
-	cmp	r14, r7				/* if passed-in SCSI command has reached its length */
-	bnh	3f
-	ld.b	0[r6], r11			/* get next byte in command */
+	cmp	r14, r7
+	bnh	.Lcmd_fail			/* never pad an unexpected extra command request */
+	ld.b	0[r6], r11
 	add	1, r6
-3:
 	add	1, r14
 	movea	0x11, r0, r12
 	out.h	r0, 0x600[r0]			/* select KING reg 0 */
@@ -1133,16 +1147,16 @@ _eris_scsi_command:
 3:
 
 	out.h	r10, 0x600[r0]			/* select KING reg 1 */
-	out.h	r10, 0x604[r0]			/* reg <- 1 (ASSERT DATA BUS (de-assert ACK)) */
+	out.h	r0, 0x604[r0]			/* release ACK and data before target drives the reply */
 
 	/* The wait for the next REQ is the long one: after the final CDB
 	 * byte the drive may seek / retry a marginal sector for seconds
 	 * before asserting REQ for the next phase.  Use the long timeout,
-	 * and treat a BSY drop as (unexpected) completion. */
+	 * and reject a disconnect (SCDEV 2.3). */
 	movw	CD_DATA_TIMEOUT, r16
 3:	in.h	0x602[r0], r11
 	andi	0x40, r11, r12			/* BSY dropped -> bus free */
-	be	.Lcmd_done
+	be	.Lcmd_fail
 	andi	0x20, r11, r11			/* wait for REQ */
 	bne	2f
 	add	-1, r16

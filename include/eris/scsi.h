@@ -88,7 +88,7 @@ typedef enum
 	SCSI_STATUS_GOOD            = 0x0,
 	SCSI_STATUS_CHECK_CONDITION = 0x2,
 	SCSI_STATUS_CONDITION_MET   = 0x4,
-	SCSI_STATUS_BUSY            = 0x6,
+	SCSI_STATUS_BUSY            = 0x8,
 	SCSI_STATUS_INTERMEDIATE    = 0x10
 } scsi_status;
 typedef enum {
@@ -223,7 +223,7 @@ void eris_scsi_abort(void);
  *
  * \param cdb Command bytes.
  * \param len Length of the command data.
- * \return Bytes of command actually transferred, or SCSI_ERR_TIMEOUT if a
+ * \return Bytes of command actually transferred, SCSI_ERR_BUS_BUSY before selection, or SCSI_ERR_TIMEOUT if a
  *         handshake wedged / the target never responded (bus is released
  *         before returning, so the caller may retry or reset).
  */

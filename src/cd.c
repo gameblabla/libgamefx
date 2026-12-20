@@ -431,7 +431,10 @@ static int cd_read_kram_c0(u32 lba, u32 kram_addr, u32 blocks, int path)
 			cd_delay(CD_DELAY_RETRY);
 		}
 
-		(void)eris_scsi_command(cdb, 10);
+		if (eris_scsi_command(cdb, 10) != 10) {
+			cd_drain_to_bus_free();
+			continue;
+		}
 
 		/* Wait (bounded) for a decisive phase. */
 		spins = CD_SPIN_LONG;
@@ -461,7 +464,7 @@ static int cd_read_kram_c0(u32 lba, u32 kram_addr, u32 blocks, int path)
 
 		st = cd_wait_status(CD_SPIN_LONG);
 		last_st = st;
-		if (st == SCSI_STATUS_GOOD || st == CD_ST_BUS_FREE) {
+		if (st == SCSI_STATUS_GOOD) {
 			/* SCSI status is NOT sufficient.  Every failing cell of
 			 * the 2026-07-24 matrix returned GOOD from a transfer
 			 * that moved nothing, and a caller that trusts status
@@ -606,7 +609,10 @@ int eris_cd_read_kram_bounded(u32 lba, u32 kram_addr, u32 size, u32 chunk_bytes)
 			cd_delay(CD_DELAY_RETRY);
 		}
 
-		(void)eris_scsi_command(cdb, 10);
+		if (eris_scsi_command(cdb, 10) != 10) {
+			cd_drain_to_bus_free();
+			continue;
+		}
 
 		spins = CD_SPIN_LONG;
 		while (spins--) {
@@ -660,7 +666,7 @@ int eris_cd_read_kram_bounded(u32 lba, u32 kram_addr, u32 size, u32 chunk_bytes)
 		last_st = st;
 
 		if (ok && remaining == 0 &&
-		    (st == SCSI_STATUS_GOOD || st == CD_ST_BUS_FREE)) {
+		    st == SCSI_STATUS_GOOD) {
 			ret = 1;
 			break;
 		}
@@ -774,7 +780,10 @@ int eris_cd_read_kram_retail(u32 lba, u32 kram_addr, u32 size, u32 chunk_bytes)
 			cd_delay(CD_DELAY_RETRY);
 		}
 
-		(void)eris_scsi_command(cdb, 10);
+		if (eris_scsi_command(cdb, 10) != 10) {
+			cd_drain_to_bus_free();
+			continue;
+		}
 
 		spins = CD_SPIN_LONG;
 		while (spins--) {
@@ -838,7 +847,7 @@ int eris_cd_read_kram_retail(u32 lba, u32 kram_addr, u32 size, u32 chunk_bytes)
 		last_st = st;
 
 		if (ok && remaining == 0 &&
-		    (st == SCSI_STATUS_GOOD || st == CD_ST_BUS_FREE)) {
+		    st == SCSI_STATUS_GOOD) {
 			ret = 1;
 			break;
 		}
@@ -986,7 +995,10 @@ int eris_cd_read_hudson_blk(u32 lba, u8 *buf, u32 size, u32 block, u32 scratch, 
 				eris_cd_retry_hook();
 			cd_delay(CD_DELAY_RETRY);
 		}
-		(void)eris_scsi_command(cdb, 10);
+		if (eris_scsi_command(cdb, 10) != 10) {
+			cd_drain_to_bus_free();
+			continue;
+		}
 		spins = CD_SPIN_LONG;
 		while (spins--) {
 			ph = eris_scsi_get_phase();
@@ -1035,7 +1047,7 @@ int eris_cd_read_hudson_blk(u32 lba, u8 *buf, u32 size, u32 block, u32 scratch, 
 		st = cd_wait_status(CD_SPIN_LONG);
 		last_st = st;
 		hudson_disarm();
-		if (ok && (st == SCSI_STATUS_GOOD || st == CD_ST_BUS_FREE)) {
+		if (ok && st == SCSI_STATUS_GOOD) {
 			ret = 1;
 			break;
 		}
@@ -1121,7 +1133,10 @@ u32 eris_cd_read(u32 lba, u8 *buf, u32 size)
 			cd_delay(CD_DELAY_RETRY);
 		}
 
-		(void)eris_scsi_command(cdb, 10);
+		if (eris_scsi_command(cdb, 10) != 10) {
+			cd_drain_to_bus_free();
+			continue;
+		}
 
 		spins = CD_SPIN_LONG;
 		while (spins--) {
@@ -1145,7 +1160,7 @@ u32 eris_cd_read(u32 lba, u8 *buf, u32 size)
 		last_st = st;
 
 		if (got == size &&
-		    (st == SCSI_STATUS_GOOD || st == CD_ST_BUS_FREE)) {
+		    st == SCSI_STATUS_GOOD) {
 			ret = rounded;
 			break;
 		}
@@ -1192,7 +1207,10 @@ int eris_cd_read_kram_pio(u32 lba, u32 kram_addr, int incr, u32 size)
 			cd_delay(CD_DELAY_RETRY);
 		}
 
-		(void)eris_scsi_command(cdb, 10);
+		if (eris_scsi_command(cdb, 10) != 10) {
+			cd_drain_to_bus_free();
+			continue;
+		}
 
 		spins = CD_SPIN_LONG;
 		while (spins--) {
@@ -1228,7 +1246,7 @@ int eris_cd_read_kram_pio(u32 lba, u32 kram_addr, int incr, u32 size)
 		last_st = st;
 
 		if (remaining == 0 &&
-		    (st == SCSI_STATUS_GOOD || st == CD_ST_BUS_FREE)) {
+		    st == SCSI_STATUS_GOOD) {
 			ret = 1;
 			break;
 		}
