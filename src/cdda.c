@@ -1,600 +1,594 @@
 /*
-        libpcfx -- A set of libraries for controlling the NEC PC-FX
-
-Copyright (C) 2026              CD-DA playback support
+        libgamefx -- the PC-FX library, a fork of libpcfx
 
 # This code is licensed to you under the terms of the MIT license;
 # see file LICENSE or http://www.opensource.org/licenses/mit-license.php
 */
 
-/*
- * CD-DA playback. See include/eris/cdda.h for the API contract.
+/* CD-DA playback. include/eris/cdda.h has the API.
  *
- * The drive is an NEC CD-ROM unit speaking a SCSI dialect with vendor audio
- * commands; playback is armed with a D8/D9 pair and stopped with DA. The
- * command bytes go out through the same eris_scsi_command()/eris_scsi_status()
- * path that the retail DMA readers use, and the output level goes through
- * cdda_set_volume() (KING ports 0x12A/0x12C).
+ * After the drivers of Rusty, Z-Fighter and FE_game (pfx_bgm.c), whose music plays on a console. Command formats: NEC's SCSI command manual
+ * (AUDIO TRACK SEARCH D8, PLAY D9, STILL DA, SET STOP-TIME DB, READ SUBCODE-Q DD, READ TOC DE).
+ *
+ *   1. D8 has PLAY = 0. It answers when the head has ARRIVED (seconds on a burned disc). Only then is D9 sent.
+ *   2. Nothing is asked and nothing else is sent while the head is on its way.
+ *   3. A refused D9 is sent again by itself. A new D8 would begin the seek again, and the next D9 would be refused too.
+ *   4. Positions are M:S:F in BCD out of the disc's TOC; track numbers (BCD too: binary 10..15 are refused) are the way without a TOC.
+ *   5. The music manager gives the drive a command's bytes at once and looks for the answer once per pump. (eris_scsi_command waits for it.)
+ *   6. Interrupts are off for one KING register pair at a time, never for a wait.
+ *   7. A command given up on leaves the bus free, or every later one fails, data reads as well.
+ *
+ * Until 2026-12-28 this file sent D8 with PLAY = 1 and D9 behind it, and waited for the drive inside the pump.
  */
-
-#include <eris/cdda.h>
-#include <eris/scsi.h>
+#include <pcfx/types.h>
+#include <pcfx/v810.h>
 #include <pcfx/sound.h>
-#include <pcfx/timer.h>  /* interval-timer guard around SCSI sequences */
+#include <eris/cd.h>
+#include <eris/cdda.h>
 
-/* NEC vendor audio commands. */
-#define CDDA_CMD_SET_START 0xD8  /* SAPSP: set start position                */
-#define CDDA_CMD_SET_END   0xD9  /* SAPEP: set end position + mode           */
-#define CDDA_CMD_PAUSE     0xDA  /* pause/still                              */
+/* times in fields */
+#define QUIET         8         /* from the end of a data read to the D8 */
+#define SPACING       8         /* between two tries of a D9, and before a DD */
+#define D9_TRIES     16         /* refusals of a D9 before the D8 counts as lost */
+#define STARTS        4         /* failed starts before the drive gets a rest */
+#define REST        600
+#define SEEK_LIMIT 1200         /* D8, D9: a burned disc's seek took 399 */
+#define QUICK_LIMIT 180         /* commands without a seek */
+#define ASK_EVERY   600         /* a DD costs a console up to a field: ask rarely */
+#define ASK_END     150         /* and not near the end of a track played once: the drive may hang on the question */
+#define READY_LIMIT 600         /* after a reset, until the drive has the disc again */
+#define MAX_RESETS    4
 
-/* D8/SAPSP mode byte (cdb[1]).
- *
- * This is NOT the D9 mode encoding. The PC-FX BIOS's own CD player -- the one
- * that plays this very disc on this very console when the game cannot -- sends
- * exactly two commands and no D9 at all:
- *
- *     d8 00 01 00 00 00 00 00 00 80    (seek to track 1, stay paused)
- *     d8 01 01 00 00 00 00 00 00 80    (seek to track 1 and PLAY)
- *
- * captured from the drive's command buffer in two save states taken either side
- * of the button press that starts playback: the first state has CDDAStatus = ff
- * / PlayMode = 0 (idle), the second CDDAStatus = 1 / PlayMode = 1 (playing),
- * and the only thing that changed on the bus is cdb[1] going 0 -> 1. */
-#define CDDA_SAPSP_PAUSE   0x00
-#define CDDA_SAPSP_PLAY    0x01
+volatile struct eris_cdda_debug eris_cdda_dbg;      /* not static: tests find it in RAM by its name */
+const volatile struct eris_cdda_debug *eris_cdda_music_debug(void) { return &eris_cdda_dbg; }
 
-/* Track-number addressing: cdb[9] bit 7 selects "track" over MSF/LBA. */
-#define CDDA_ADDR_TRACK    0x80
+/* ------------------------------------------------------------------ the bus */
+#define SEL        0x02         /* port 0x602, the bus lines: reading it needs no KING register select */
+#define REQ        0x20
+#define BSY        0x40
+#define PHASE      0x1C         /* MSG, C/D, I/O; they mean something only while REQ is up */
+#define DATA_IN    0x04
+#define COMMAND    0x08
+#define STATUS     0x0C
+#define MESSAGE_IN 0x1C
+#define SPINS      0x20000u
+#define NO_ANSWER  0xFF
 
-#define CDDA_CDB_LEN       10
-
-/* Park the 5380 in its idle mode after a command.
- *
- * KING register 2 is the 5380 MODE register, not an interrupt register — the
- * name and comment this helper used to carry ("clear phase IRQ") were wrong,
- * and they were the excuse for calling it on the play path where it does not
- * belong. Retail's teardown, transcribed from four discs in
- * docs/RETAIL_SCSI_TRACE.md, ends every transfer by walking MODE 3 -> 1 -> 0,
- * so landing on MODE 0 when the bus should go quiet is what the silicon
- * expects. That is a stop-path job.
- *
- * It is also a KING 0x600/0x604 register-select/data sequence, so it carries
- * the same interval-timer guard as everything else here: unguarded, a timer IRQ
- * landing between the select and the data write lands the 0 in whatever
- * register the handler selected. It used to run unguarded. */
-static void cdda_scsi_mode_idle(void)
+static unsigned bus(void)
 {
-	u16 tcr = timer_read_control();
-
-	if (tcr & 1)
-		timer_write_control(tcr & ~1);
-
-	__asm__ volatile (
-		"out.h %[two],0x600[r0]\n"
-		"out.h r0,0x604[r0]\n"
-		:: [two] "r" (2) : "memory");
-
-	timer_write_control(tcr);
+    unsigned v;
+    __asm__ volatile ("in.h 0x602[r0], %0" : "=r"(v) : : "memory");
+    return v & 0xFF;
 }
 
-/* The drive ignores the second half of the D8/D9 pair if it arrives too soon
- * after the first. Spin instead of using a timer so this stays callable before
- * the timer subsystem is up and from any context. */
-#define CDDA_WAIT_CYCLES 0x800
-
-static void cdda_wait(void)
+/* One KING register. Select and data belong together: an interrupt between them that touches KING would send the data elsewhere.
+ * It leaves KRAM's data port (0x0E) selected: a KRAM stream that goes on must not write to a SCSI register (bit 7 of one resets the drive). */
+static __attribute__((noinline)) void kreg(unsigned reg, unsigned value)
 {
-	int n = CDDA_WAIT_CYCLES;
-	while (n-- > 0) {
-		__asm__ volatile ("nop\nnop\nnop\nnop" ::: "memory");
-	}
+    const int psw = irq_disable();
+    __asm__ volatile ("out.h %0, 0x600[r0]\n\tout.h %1, 0x604[r0]\n\tout.h %2, 0x600[r0]"
+                      : : "r"(reg), "r"(value), "r"(0x0E) : "memory");
+    irq_restore(psw);
 }
 
-static void cdda_zero_cdb(u8 *cdb)
+static int bus_wait(unsigned mask, unsigned want)
 {
-	int i;
-	for (i = 0; i < CDDA_CDB_LEN; i++)
-		cdb[i] = 0;
+    u32 n;
+    for (n = SPINS; n; n--)
+        if ((bus() & mask) == want) return 1;
+    return 0;
 }
 
-/* Local (negative) result from cdda_issue(); real SCSI status bytes are >= 0.
- * Same convention as cd.c. */
-#define CDDA_ST_TIMEOUT    (-8)
+static void lines_off(void) { kreg(1, 0); kreg(3, 0); }
 
-/* Issue one audio CDB and consume the drive's answer.
- *
- * This is deliberately the shape of the known-good CD-DA code on this hardware:
- * send the CDB, spin the fixed settle, then call eris_scsi_status() ONCE,
- * unconditionally. Nothing else.
- *
- * It used to poll eris_scsi_get_phase() first and only call eris_scsi_status()
- * on a STATUS reading, treating anything else as a rejection after 0x4000
- * spins. That wrapper is what broke playback: eris_scsi_status() ALREADY
- * dispatches on the phase itself (scsi_phase_status_tbl) and every one of its
- * four handshake waits is bounded by TIMEOUT_LOOP, so the poll adds no safety —
- * it only adds a way to return without consuming the status. A command whose
- * status is never consumed leaves the target holding the bus, so the NEXT
- * command fails too, and the manager above reads that as "the drive keeps
- * refusing": retry, retry, give up, silence. Exactly the reported symptom.
- *
- * The interval-timer guard stays. eris_scsi_command/status are KING 0x600/0x604
- * register sequences and a timer IRQ landing inside one corrupts it on real
- * hardware (silicon-verified; see the guard comment in cd.c). Retail's own
- * driver disables interrupts around its KING sequences for the same reason
- * (docs/RETAIL_SCSI_TRACE.md section 7). Only the enable bit is touched, and
- * prior state is restored verbatim.
- *
- * Returns the drive's status byte, or CDDA_ST_TIMEOUT if the handshake timed
- * out. */
-static int cdda_issue(u8 *cdb)
+/* Selects the drive and gives it the command's bytes: 1 = sent. It does not wait for the answer. */
+static int hand_over(const u8 *cdb)
 {
-	u16 tcr = timer_read_control();
-	int st;
+    const int length = cdb[0] < 0x20 ? 6 : 10;
+    volatile int settle;
+    int sent = 0;
 
-	if (tcr & 1)
-		timer_write_control(tcr & ~1);
-
-	eris_scsi_command(cdb, CDDA_CDB_LEN);
-
-	/* The drive ignores the second half of a D8/D9 pair that arrives too
-	 * soon after the first, so the fixed settle stays exactly as it is. */
-	cdda_wait();
-
-	st = (int)eris_scsi_status();
-
-	timer_write_control(tcr);
-	return (st >= 0) ? st : CDDA_ST_TIMEOUT;
+    if (!bus_wait(BSY | SEL, 0)) return 0;          /* never into the end of the last command */
+    kreg(3, 0);
+    kreg(0, 0x84);                                  /* our id and the drive's */
+    kreg(1, 1);
+    for (settle = 0; settle < 8; settle++) { }
+    kreg(1, 5);                                     /* SEL */
+    if (bus_wait(BSY, BSY)) {
+        kreg(1, 0);
+        if (bus_wait(REQ, REQ) && (bus() & PHASE) == COMMAND) {
+            kreg(3, 2);
+            for (; sent < length; sent++) {
+                if (!bus_wait(REQ, REQ) || (bus() & PHASE) != COMMAND) break;
+                kreg(0, cdb[sent]);
+                kreg(1, 1);
+                kreg(1, 0x11);                      /* ACK */
+                if (!bus_wait(REQ, 0)) break;
+                kreg(1, 1);
+            }
+        }
+    }
+    lines_off();
+    return sent == length;
 }
 
-/* Track numbers go out as BCD, because that is what the drive validates.
- *
- * This was the silent-during-gameplay bug, and it is worth writing down why the
- * evidence that said "plain binary" said nothing at all.
- *
- * Team Innocent, a retail disc caught mid-playback (save state,
- * CDRM.command_buffer), holds
- *
- *     D9 03 09 00 00 00 00 00 80 00
- *
- * and the BIOS's own CD player sends d8 01 01 ... 80. Track 9 and track 1.
- * BOTH encodings produce those exact bytes: 1..9 is 0x01..0x09 either way. Not
- * one of the traces this driver was built from addresses a track above 9, so
- * none of them can tell the two apart -- and the comment that used to sit here
- * read them as proof of binary anyway.
- *
- * What does discriminate:
- *
- *   * the drive REJECTS non-BCD. cdb[2] in track mode is parsed by the same
- *     BCD_to_U8_check() as cdb[2..4] in MSF mode, and MSF-as-BCD is not in
- *     doubt anywhere in the NEC command set. A nibble above 9 is
- *     ILLEGAL REQUEST / INVALID PARAMETER -- a CHECK CONDITION, which
- *     cdda_accepted() correctly reads as a refusal.
- *   * the PC Engine CD-ROM^2 BIOS CD_PLAY takes BCD track numbers for these
- *     same D8/D9 vendor commands on this same drive family.
- *
- * And it predicts the symptom exactly. This disc's music sits on tracks 3..16
- * (cdda_tracks.h). Binary tracks 3..9 are legal BCD and play; binary 10..16 go
- * out as 0x0A..0x10, of which 0x0A..0x0F are invalid BCD and 0x10 addresses
- * track TEN. The title theme is Song11 -> track 5, which plays. E1M1 is
- * Song5 -> track 12 -> 0x0C, rejected, every retry, for the whole level. So is
- * the intermission (track 12) and every one of E1M1..E1M5. E1M6..E1M9 land on
- * tracks 4..7 and would have played -- the report is "only at the title
- * screen" because the player never got past a level whose track is above 9.
- *
- * Note this also bit the D9 END position one track earlier than the D8: a track
- * 9 play bounds at "10", which under binary was 0x0A and refused, so Song15
- * played but never looped.
- *
- * Tracks are 1..99 (checked in eris_cdda_play), so the BCD form always fits. */
-static u8 cdda_track_bcd(u8 track)
+/* One byte from the drive: 1 = here it is, 0 = it offers another phase, -1 = nothing. */
+static int byte_in(unsigned phase, u8 *byte)
 {
-	return (u8)(((track / 10u) << 4) | (track % 10u));
+    unsigned lines, data;
+    u32 n = SPINS;
+    int psw, ok;
+
+    for (;;) {
+        lines = bus();
+        if (!(lines & BSY)) return -1;
+        if (lines & REQ) break;
+        if (!--n) return -1;
+    }
+    if ((lines & PHASE) != phase) return 0;
+    psw = irq_disable();
+    __asm__ volatile ("out.h %1, 0x600[r0]\n\tout.h %2, 0x604[r0]\n\t"      /* register 3 mirrors the phase */
+                      "out.h r0, 0x600[r0]\n\tin.h 0x604[r0], %0\n\t"
+                      "out.h %3, 0x600[r0]\n\tout.h %4, 0x604[r0]\n\t"      /* ACK */
+                      "out.h %5, 0x600[r0]"
+                      : "=&r"(data) : "r"(3), "r"((lines >> 2) & 7u), "r"(1), "r"(0x10), "r"(0x0E) : "memory");
+    irq_restore(psw);
+    ok = bus_wait(REQ, 0);
+    kreg(1, 0);
+    *byte = (u8)data;
+    return ok ? 1 : -1;
 }
 
-/* Issue one D8 or D9 with the given track. One command per position: no second
- * attempt in another encoding. A "fallback" that re-sends a rejected command
- * in the other encoding addresses a DIFFERENT track whenever the two differ,
- * which is exactly the range where a fallback would ever fire. */
-static int cdda_set_position(u8 op, u8 mode, u8 track)
-{
-	u8 cdb[CDDA_CDB_LEN];
-
-	cdda_zero_cdb(cdb);
-	cdb[0] = op;
-	cdb[1] = mode;
-	cdb[2] = cdda_track_bcd(track);
-	cdb[9] = CDDA_ADDR_TRACK;
-	return cdda_issue(cdb);
-}
-
-/* True unless the drive explicitly refused the command. A handshake timeout is
- * NOT a refusal: it says nothing about whether the command was executed, and
- * treating it as failure costs a real re-seek away from the track the drive was
- * just told to play. */
-static int cdda_accepted(int st)
-{
-	return !(st == SCSI_STATUS_CHECK_CONDITION || st == SCSI_STATUS_BUSY);
-}
-
-/* Start playback at a track. ONE command, and audio is running when it returns.
- *
- * This used to be a D8/SAPSP with cdb[1] = 0 (seek and stay paused) followed
- * ~0x800 spins later by a D9/SAPEP whose mode byte was what actually started
- * the audio. That pair is the documented idiom and it is what a retail disc
- * caught mid-playback holds in its command buffer -- but it has a failure mode
- * this port hits and a title that streams less does not:
- *
- *   D8 returns GOOD as soon as the command is ACCEPTED, then the head seeks.
- *   Doom issues its music change right after a level load, so the head is
- *   somewhere in a ten-megabyte data track and the seek to the audio area is
- *   long. The D9 lands in the middle of it and the drive answers BUSY -- which
- *   in SCSI means the command was NOT executed, so the end position and mode
- *   were never installed and the drive sits paused at the start position
- *   forever. The manager reads that as a refusal and re-issues the PAIR, whose
- *   D8 restarts the seek, so the next D9 lands mid-seek too. Seek, refuse,
- *   seek, refuse, give up: exactly "it spins, it tries, it fails, and then
- *   gives up trying to play the sound track".
- *
- * The BIOS's own CD player has no such pair to get out of step. It plays with a
- * single D8 carrying cdb[1] = 1 (see CDDA_SAPSP_PLAY), and the user confirmed
- * that player works on this console with this disc while the game does not.
- * One command cannot be refused halfway through its own seek. */
-static int cdda_start_at(u8 track)
-{
-	return cdda_accepted(cdda_set_position(CDDA_CMD_SET_START,
-	                                       CDDA_SAPSP_PLAY, track));
-}
-
-/* Install the exclusive end position and the repeat mode.
- *
- * D8 above already has the audio running, to the end of the disc if nothing
- * else is said. This is the command that bounds it -- cdb[1] & 7: 0 is silent,
- * 4 loops, anything else plays once. Retail sends mode 3 (Team Innocent,
- * D9 03 09 ... 80).
- *
- * It is deliberately a SEPARATE call so the manager can retry it on its own,
- * frames later, without re-issuing the D8 underneath it. A D9 the drive refuses
- * now costs nothing: the track is already audible, and the worst case if every
- * retry is refused is that playback runs on past the track boundary instead of
- * looping. Silence is not one of the outcomes. */
-static int cdda_end_at(u8 track, u8 mode)
-{
-	return cdda_accepted(cdda_set_position(CDDA_CMD_SET_END, mode, track));
-}
-
-int eris_cdda_play(u8 start_track, u8 end_track, u8 mode)
-{
-	int ok;
-
-	/* Tracks run 1..99, and the end position may be last_track + 1 (the
-	 * leadout), so 99 is the highest addressable value. */
-	if (start_track == 0 || end_track == 0 ||
-	    start_track > 99 || end_track > 99) {
-		eris_cdda_stop();
-		return 0;
-	}
-
-	ok = cdda_start_at(start_track);
-
-	/* Back-to-back for callers outside the music manager, which has no frames
-	 * to spread the two commands over. The settle is the one the known-good
-	 * code on this console uses; a D9 refused here is not reported, because by
-	 * then the audio is already playing. */
-	cdda_wait();
-	(void)cdda_end_at(end_track, mode);
-
-	/* Nothing is written to the SCSI block after this. The play path used to
-	 * finish with an unguarded MODE-register write; the drive is playing by
-	 * then and does not want the bus touched again. */
-	return ok;
-}
-
-void eris_cdda_stop(void)
-{
-	u8 cdb[CDDA_CDB_LEN];
-
-	/* Pause/still. A D8/D9 pair addressing track 0 is invalid in track mode
-	 * and can leave the previous track audible, so use the real stop. */
-	cdda_zero_cdb(cdb);
-	cdb[0] = CDDA_CMD_PAUSE;
-	(void)cdda_issue(cdb);
-
-	cdda_scsi_mode_idle();
-}
-
-void eris_cdda_set_volume(u8 left, u8 right)
-{
-	cdda_set_volume(left, right);
-}
-
-/* ---------------------------------------------------------- read accounting */
-
-static volatile u32 cdda_read_seq_counter = 0;
-
-void eris_cdda_notify_cd_read(void)
-{
-	cdda_read_seq_counter++;
-}
-
-u32 eris_cdda_read_seq(void)
-{
-	return cdda_read_seq_counter;
-}
-
-/* ----------------------------------------------------------- music manager */
-
-/* Frames to keep retrying the stop command after silence is requested. One DA
- * can be swallowed if it lands while the bus is still settling from a read. */
-#define CDDA_SILENCE_STOP_FRAMES 10
-
-/* The PLAY side needs the same protection, and it is now driven by the drive.
- *
- * A play is issued in exactly the circumstance the comment above describes --
- * the first quiet frame after a load -- and can be dropped the same way. This
- * used to be covered by re-issuing a fixed number of times regardless, with the
- * output held muted across the whole window so the healthy case didn't stutter.
- * That cost every track a mandatory late start AND up to three extra seeks to
- * the audio track even when the first play had been accepted -- which is the
- * pause at the top of a level.
- *
- * eris_cdda_play() now reports whether the drive REFUSED the command, so the
- * healthy path issues once and unmutes on the same frame: no extra seeks, no
- * delay. The budget below is spent only on plays the drive explicitly rejected
- * (CHECK CONDITION / BUSY). An unanswered command no longer counts as a
- * failure -- treating it as one is what spent this budget on every single
- * level start, which the drive experiences as three extra seeks away from the
- * audio track it was told to play. */
-#define CDDA_PLAY_RETRIES        4
-#define CDDA_PLAY_RETRY_SPACING  4   /* frames between re-issues */
-
-/* The D9 that bounds the track gets its own, much longer budget, because the
- * thing it is waiting out is a physical seek: the D8 that started playback has
- * the head travelling from wherever the last level load left it to the audio
- * area, and the drive answers BUSY until it arrives. 8 tries 8 frames apart is
- * a little over a second of cover at 60 Hz, comfortably longer than a
- * full-stroke seek. Nothing is muted while this runs -- the audio is already
- * playing, this only decides where it stops. */
-#define CDDA_BOUND_RETRIES       8
-#define CDDA_BOUND_SPACING       8   /* frames between D9 attempts */
-
-/* Require the bus to have been quiet for more than a single frame before
- * issuing, so the play does not land while the drive is still settling out of
- * the last read of a load -- the documented way a DA gets dropped. */
-#define CDDA_SETTLE_FRAMES       2
-
+/* ------------------------------------------------------------- one command */
 static struct {
-	u8  desired_track;   /* what we want playing (0 = silence)   */
-	u8  desired_loop;    /* CDDA_MODE_LOOP or CDDA_MODE_NORMAL   */
-	u8  active_track;    /* what we last issued a play for       */
-	u8  active_loop;     /* mode we last issued                  */
-	u8  volume;          /* requested output level               */
-	u8  applied_volume;  /* level currently programmed into KING */
-	u8  paused;          /* pause latched, track remembered      */
-	u8  stop_frames;     /* remaining stop retries               */
-	u8  play_pending;    /* last play was refused; output muted  */
-	u8  play_retries;    /* remaining play re-issues             */
-	u8  play_wait;       /* frames until the next play re-issue  */
-	u8  bound_pending;   /* D9 still owed; audio already running */
-	u8  bound_retries;   /* remaining D9 attempts                */
-	u8  bound_wait;      /* frames until the next D9 attempt     */
-	u8  quiet_frames;    /* consecutive pumps with no CD read    */
-	u32 active_seq;      /* read seq when the current play was issued */
-	u32 last_read_seq;   /* read seq seen on the previous pump   */
-} cdda_music;
+    u8 want, loop, paused, volume;  /* what the game asked for; want 0 = nothing */
+    u8 state;                       /* the drive, on the way to `want` */
+    u8 halt;                        /* it still plays what nobody wants: a DA is owed */
+    u8 reading;                     /* between before_read and after_read */
+    u8 quiet;                       /* a read is over: the next pump starts QUIET */
+    u8 wake, stop_time;             /* owed after a reset: TEST UNIT READY until good, then SET STOP-TIME */
+    u8 op, busy, stale;             /* the command in flight; what it was for is over */
+    u8 loops;                       /* the drive repeats the track by itself (mode 4) */
+    u8 d9_tries, bad, fails, checked;
+    int applied;                    /* the level in KING's ports, -1 = not known */
+    u32 now, sent, next, asked;     /* next: no command before this field */
+    u32 from, t0;                   /* the track was `from` sectors in at field t0 */
+    u32 since;                      /* when the drive was first asked whether it is ready */
+    u8 data[10];
+    u32 got;
+} m;
 
-static void cdda_apply_volume(u8 volume)
+static int before(u32 field) { return (s32)(m.now - field) < 0; }
+
+/* Leaves the bus free. A drive that holds on to it after that lets go only on a reset. */
+static void let_go(void)
 {
-	if (cdda_music.applied_volume == volume)
-		return;
-	eris_cdda_set_volume(volume, volume);
-	cdda_music.applied_volume = volume;
+    u8 b;
+    int n;
+    for (n = 0; n < 256 && (bus() & BSY); n++) {
+        const unsigned phase = bus() & PHASE;
+        if ((phase != DATA_IN && phase != STATUS && phase != MESSAGE_IN) || byte_in(phase, &b) < 0) break;
+    }
+    lines_off();
+    if ((bus() & BSY) && eris_cdda_dbg.resets < MAX_RESETS) {
+        eris_cd_reset();
+        eris_cdda_dbg.resets++;
+        m.wake = m.stop_time = 1;                   /* a reset undoes SET STOP-TIME */
+    }
 }
 
-void eris_cdda_music_init(void)
+extern void (*eris_cd_pending)(void);               /* cd.c: every eris_cd_read* calls it first */
+static void drain(void);
+
+static int send(const u8 *cdb)
 {
-	cdda_music.desired_track  = CDDA_TRACK_NONE;
-	cdda_music.desired_loop   = CDDA_MODE_LOOP;
-	cdda_music.active_track   = CDDA_TRACK_NONE;
-	cdda_music.active_loop    = CDDA_MODE_LOOP;
-	cdda_music.volume         = CDDA_VOLUME_MAX;
-	cdda_music.applied_volume = 0;
-	cdda_music.paused         = 0;
-	cdda_music.stop_frames    = CDDA_SILENCE_STOP_FRAMES;
-	cdda_music.play_pending   = 0;
-	cdda_music.play_retries   = 0;
-	cdda_music.play_wait      = 0;
-	cdda_music.bound_pending  = 0;
-	cdda_music.bound_retries  = 0;
-	cdda_music.bound_wait     = 0;
-	cdda_music.quiet_frames   = 0;
-	cdda_music.active_seq     = 0;
+    m.op = cdb[0]; m.stale = 0; m.got = 0; m.sent = m.now;
+    m.busy = (u8)hand_over(cdb);
+    if (m.busy) eris_cd_pending = drain; else let_go();
+    return m.busy;
+}
 
-	eris_cdda_set_volume(0, 0);
-	eris_cdda_stop();
+/* The status of the command in flight (0 = good), -1 = no answer yet, NO_ANSWER = given up. */
+static int poll(void)
+{
+    const unsigned lines = bus();
+    int st = -1;
+    u8 b, msg;
 
-	cdda_music.last_read_seq = eris_cdda_read_seq();
+    if (!(lines & BSY)) st = NO_ANSWER;
+    else if (lines & REQ) {
+        while (byte_in(DATA_IN, &b) == 1)
+            if (m.got < sizeof m.data) m.data[m.got++] = b;
+        st = NO_ANSWER;
+        if (byte_in(STATUS, &b) == 1 && byte_in(MESSAGE_IN, &msg) == 1 && bus_wait(BSY | SEL, 0)) st = b;
+        kreg(3, 0);
+    } else if (m.now - m.sent > (m.op == 0xD8 || m.op == 0xD9 ? SEEK_LIMIT : QUICK_LIMIT)) st = NO_ANSWER;
+    if (st >= 0) {
+        m.busy = 0;
+        eris_cd_pending = 0;
+        if (st == NO_ANSWER) let_go();
+    }
+    return st;
+}
+
+/* For the few places that do wait: counts fields by the raster counter (port 0x300, read until two reads agree). */
+static unsigned raster(void)
+{
+    unsigned a, b;
+    do {
+        __asm__ volatile ("in.h 0x300[r0], %0\n\tin.h 0x300[r0], %1" : "=&r"(a), "=&r"(b));
+    } while ((a ^ b) & 0x3FE0);
+    return (a >> 5) & 0x1FF;
+}
+static void count_fields(void)
+{
+    static unsigned last;
+    const unsigned line = raster();
+    if (line < last) m.now++;
+    last = line;
+}
+static int finish(void)                            /* bounded by poll; the count ends it should the raster stand still */
+{
+    u32 n = 0x2000000u;
+    int st;
+    while ((st = poll()) < 0) {
+        count_fields();
+        if (!--n) { m.busy = 0; eris_cd_pending = 0; let_go(); return NO_ANSWER; }
+    }
+    return st;
+}
+static void rest(u32 fields) { const u32 t = m.now; u32 n = fields << 14; while (m.now - t < fields && --n) count_fields(); }
+
+/* ----------------------------------------------------------------- the TOC */
+static u32 g_lba[101];                              /* [t] of track t, [last + 1] of the lead-out; 0 = not known */
+static int g_last, g_data, g_music, g_music_last;
+
+static u8 bcd(u32 v) { return (u8)(v / 10u << 4 | v % 10u); }
+static u32 unbcd(u8 v) { return (u32)(v >> 4) * 10u + (v & 15u); }
+static int is_bcd(u8 v) { return v < 0xA0 && (v & 15) < 10; }
+
+static int quick(u8 op, u8 a, u8 b)
+{
+    const u8 cdb[10] = { op, a, b };
+    return send(cdb) ? finish() : NO_ANSWER;
+}
+static int toc_lba(u32 *lba)                        /* M:S:F out of the answer */
+{
+    const u8 *d = m.data;
+    u32 a;
+    if (m.got < 3 || !is_bcd(d[0]) || !is_bcd(d[1]) || !is_bcd(d[2])) return 0;
+    a = (unbcd(d[0]) * 60u + unbcd(d[1])) * 75u + unbcd(d[2]);
+    if (a < 150u) return 0;
+    *lba = a - 150u;
+    return 1;
+}
+static int read_toc(void)
+{
+    int t, last;
+
+    g_data = g_music = g_music_last = 0;
+    if (quick(0xDE, 0, 0) || m.got < 2 || !is_bcd(m.data[1])) return 0;
+    last = (int)unbcd(m.data[1]);
+    if (last < 1) return 0;
+    if (quick(0xDE, 1, 0) || !toc_lba(&g_lba[last + 1])) return 0;
+    for (t = 1; t <= last; t++) {
+        if (quick(0xDE, 2, bcd((u32)t)) || m.got < 4 || !toc_lba(&g_lba[t])) return 0;
+        if (m.data[3] & 4) { if (!g_data) g_data = t; }
+        else if (g_data && !g_music) g_music = g_music_last = t;
+        else if (g_music && g_music_last == t - 1) g_music_last = t;
+    }
+    g_last = last;
+    return 1;
+}
+
+/* Until the drive has the disc (its first answers may be refusals), then SET STOP-TIME 0: the motor never stops by itself, which would make the
+ * next start seconds slower. */
+static int get_ready(void)
+{
+    const u32 t = m.now;
+    int st;
+    while ((st = quick(0x00, 0, 0)) != 0 && m.now - t < READY_LIMIT) rest(SPACING);
+    m.wake = m.stop_time = 0;
+    if (!st) (void)quick(0xDB, 0, 0);
+    return !st;
+}
+
+int eris_cdda_first_track(void) { return g_music; }
+int eris_cdda_last_track(void) { return g_music_last; }
+int eris_cdda_data_track(void) { return g_data; }
+u32 eris_cdda_track_lba(int track) { return track >= 1 && track <= g_last + 1 ? g_lba[track] : 0; }
+
+/* --------------------------------------------------------------- the music */
+static u32 length(void)                             /* sectors of the wanted track, 0 = not known */
+{
+    const u32 a = eris_cdda_track_lba(m.want), z = eris_cdda_track_lba(m.want + 1);
+    return a && z > a ? z - a : 0;
+}
+static u32 position(void) { return m.from + (m.now - m.t0) * 1251u / 1000u; }      /* 75 sectors a second, 59.94 fields */
+
+static void apply_volume(void)                      /* heard from the D9 on: the head stands at the track, nothing else can sound */
+{
+    int v;
+    if (!m.want && m.applied < 0) return;             /* the ports are the caller's: eris_cdda_play, eris_cdda_set_volume */
+    v = m.want && !m.paused && !m.reading && (m.state == CDDA_STATE_STARTING || m.state == CDDA_STATE_PLAYING) ? m.volume : 0;
+    if (v != m.applied) { cdda_set_volume((u8)v, (u8)v); m.applied = v; }
+}
+
+/* The drive is taken off the track; where it was is kept. A command in flight is not cut short: its answer comes, and is ignored. */
+static void leave(void)
+{
+    if (m.state == CDDA_STATE_PLAYING) {
+        const u32 n = length();
+        m.from = n ? position() % n : 0;
+    }
+    if (m.state == CDDA_STATE_STARTING || m.state == CDDA_STATE_PLAYING) m.halt = 1;
+    if (m.state != CDDA_STATE_OVER) m.state = CDDA_STATE_IDLE;
+    m.stale = 1;
+}
+
+static void audio(u8 op, u8 mode, int track, s32 offset)       /* D8 or D9 */
+{
+    const u32 lba = eris_cdda_track_lba(track);
+    u8 cdb[10] = { op, mode };
+    if (lba) {
+        const u32 a = lba + 150u + (u32)offset;
+        cdb[2] = bcd(a / 4500u); cdb[3] = bcd(a / 75u % 60u); cdb[4] = bcd(a % 75u);
+        cdb[9] = 0x40;                              /* M:S:F */
+    } else {
+        cdb[2] = bcd((u32)track);
+        cdb[9] = 0x80;                              /* a track number */
+    }
+    send(cdb);
+}
+
+static void again(void)                             /* this start has failed: from the D8, never silent for good */
+{
+    leave();
+    m.next = m.now + SPACING;
+    if (++m.fails >= STARTS) { m.fails = 0; m.next = m.now + REST; }
+    eris_cdda_dbg.restarts++;
+}
+
+static void answered(int st)
+{
+    if (st) eris_cdda_dbg.refused++;
+    if (m.op == 0x00) {                             /* after a reset: until the drive has the disc */
+        m.wake = st && m.now - m.since < READY_LIMIT ? 2 : 0;
+        m.next = m.now + SPACING;
+    } else if (m.op == 0xDB) m.stop_time = 0;
+    if (m.stale) return;
+
+    if (m.op == 0xD8) {
+        if (st) { again(); return; }
+        m.state = CDDA_STATE_ARMED;
+        m.d9_tries = 0;
+    } else if (m.op == 0xD9) {
+        if (!st) {
+            m.state = CDDA_STATE_PLAYING;
+            m.t0 = m.now; m.asked = m.now + SPACING; m.bad = m.checked = 0;
+        } else if (st != NO_ANSWER && ++m.d9_tries < D9_TRIES) {
+            m.state = CDDA_STATE_ARMED;               /* the same D9 again: no new seek */
+            m.next = m.now + SPACING;
+        } else again();
+    } else if (m.op == 0xDD && m.state == CDDA_STATE_PLAYING) {
+        /* 0: 0 = plays, 1 still, 2 paused, 3 stopped; 2: track; 4..6: M:S:F into the track */
+        const u8 *q = m.data;
+        m.checked = 1;
+        if (st || m.got < 7) return;                /* no answer proves nothing: it is heard anyway */
+        if (q[0] == 0 && q[2] == bcd(m.want)) {
+            m.from = (unbcd(q[4]) * 60u + unbcd(q[5])) * 75u + unbcd(q[6]);
+            m.t0 = m.now;
+            m.bad = m.fails = 0;
+            eris_cdda_dbg.confirmed++;
+        } else if (++m.bad >= 3) again();           /* once or twice: not off yet, or going back to its beginning */
+        else m.asked = m.now + SPACING;
+    }
+}
+
+static void step(void)                              /* takes an answer, or sends one command */
+{
+    static const u8 READY[10] = { 0x00 }, STOP_TIME[10] = { 0xDB }, STILL[10] = { 0xDA }, SUBQ[10] = { 0xDD, 10 };
+    const u32 n = length();
+
+    if (m.busy) {
+        const int st = poll();
+        if (st >= 0) answered(st);
+        return;
+    }
+    if (before(m.next)) return;
+    if (m.wake) {
+        if (m.wake == 1) { m.wake = 2; leave(); m.halt = 0; m.since = m.now; }
+        send(READY);
+        return;
+    }
+    if (m.stop_time) { send(STOP_TIME); return; }
+    if (!m.want || m.paused) {
+        if (m.halt) { m.halt = 0; send(STILL); }
+        return;
+    }
+    switch (m.state) {
+    case CDDA_STATE_IDLE:
+        if (m.from + 75u >= n) m.from = 0;          /* (also without a TOC) */
+        m.halt = 0;                                 /* the seek stops what plays */
+        m.state = CDDA_STATE_SEEKING;
+        eris_cdda_dbg.seeks++;
+        audio(0xD8, 0, m.want, (s32)m.from);
+        if (!m.busy) again();
+        break;
+    case CDDA_STATE_ARMED:
+        /* Mode 4: the drive repeats from the place of the D8, for ever, without us. From further in: once to the end (3), then from the top.
+         * The end is 2 sectors before the next track: a drive that stops late does not play its first note. */
+        m.state = CDDA_STATE_STARTING;
+        m.loops = m.loop && !m.from;
+        eris_cdda_dbg.plays++;
+        audio(0xD9, m.loops ? 4 : 3, m.want + 1, -2);
+        if (!m.busy) again();
+        break;
+    case CDDA_STATE_PLAYING: {
+        const u32 at = position();
+        if (!m.loops && n && at + 2u >= n) {        /* played to its end */
+            m.from = 0;
+            m.state = m.loop ? CDDA_STATE_IDLE : CDDA_STATE_OVER;
+        } else if (!before(m.asked) && (m.loops || (n ? at + ASK_END < n : !m.checked))) {
+            m.asked = m.now + ASK_EVERY;
+            eris_cdda_dbg.checks++;
+            send(SUBQ);
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+void eris_cdda_music_pump_fields(u32 fields)
+{
+    m.now = fields;
+    if (m.reading) return;                          /* the bus belongs to the read */
+    if (m.quiet) { m.quiet = 0; m.next = m.now + QUIET; }
+    step();
+    apply_volume();
+    eris_cdda_dbg.state = m.state;
+}
+
+void eris_cdda_music_pump(void) { eris_cdda_music_pump_fields(m.now + 1u); }
+
+/* The blocking calls: the manager lets go of the drive, and the answer of a command in flight is taken. */
+static void take_over(void)
+{
+    leave();
+    m.want = m.paused = m.reading = 0;
+    m.state = CDDA_STATE_IDLE;
+    m.from = 0;
+    if (m.busy) answered(finish());
+    if (m.wake) (void)get_ready();
+    m.halt = 0;
+    m.quiet = 1;
+}
+
+int eris_cdda_music_init(void)
+{
+    int tries, t;
+
+    if (bus() & BSY) let_go();                      /* no reset at boot unless the drive holds the bus */
+    take_over();
+    m.volume = CDDA_VOLUME_MAX;
+    cdda_set_volume(0, 0); m.applied = 0;
+    (void)quick(0xDA, 0, 0);                        /* (refused when nothing plays) */
+    g_last = 0;
+    for (tries = 0; !g_last && tries < 4; tries++) {
+        if (!get_ready()) break;
+        (void)read_toc();
+    }
+    if (!g_last) { for (t = 0; t < 101; t++) g_lba[t] = 0; g_data = g_music = g_music_last = 0; }
+    return g_last != 0;
 }
 
 void eris_cdda_music_play(u8 track, int loop)
 {
-	u8 mode = loop ? CDDA_MODE_LOOP : CDDA_MODE_NORMAL;
-
-	if (cdda_music.desired_track == track &&
-	    cdda_music.desired_loop == mode && !cdda_music.paused)
-		return;
-
-	cdda_music.paused       = 0;
-	cdda_music.desired_track = track;
-	cdda_music.desired_loop  = mode;
-	if (track == CDDA_TRACK_NONE)
-		cdda_music.stop_frames = CDDA_SILENCE_STOP_FRAMES;
+    if (track < 1 || track > 99) { eris_cdda_music_stop(); return; }
+    loop = loop != 0;
+    if (track == m.want && loop == m.loop && m.state != CDDA_STATE_OVER) { m.paused = 0; return; }
+    leave();
+    m.want = track; m.loop = (u8)loop; m.paused = 0;
+    m.state = CDDA_STATE_IDLE;
+    m.from = 0; m.fails = 0;
+    if ((s32)(m.next - m.now) > QUIET) m.next = m.now;      /* (not the last track's REST) */
+    apply_volume();                                 /* the old track is silent at once */
 }
 
 void eris_cdda_music_stop(void)
 {
-	cdda_music.desired_track = CDDA_TRACK_NONE;
-	cdda_music.active_track  = CDDA_TRACK_NONE;
-	cdda_music.paused        = 0;
-	cdda_music.stop_frames   = CDDA_SILENCE_STOP_FRAMES;
-	cdda_apply_volume(0);
-	eris_cdda_stop();
+    leave();
+    m.want = m.paused = 0;
+    m.state = CDDA_STATE_IDLE;
+    m.from = 0;
+    apply_volume();
 }
 
 void eris_cdda_music_pause(void)
 {
-	if (cdda_music.paused || cdda_music.desired_track == CDDA_TRACK_NONE)
-		return;
-	cdda_music.paused      = 1;
-	cdda_music.active_track = CDDA_TRACK_NONE;
-	cdda_apply_volume(0);
-	eris_cdda_stop();
+    if (!m.want || m.paused) return;
+    leave();
+    m.paused = 1;
+    apply_volume();
 }
 
-void eris_cdda_music_resume(void)
-{
-	if (!cdda_music.paused)
-		return;
-	cdda_music.paused = 0;
-	/* active_track was cleared on pause, so the next pump re-issues the play. */
-}
+void eris_cdda_music_resume(void) { m.paused = 0; }
 
 void eris_cdda_music_set_volume(u8 volume)
 {
-	if (volume > CDDA_VOLUME_MAX)
-		volume = CDDA_VOLUME_MAX;
-	cdda_music.volume = volume;
+    m.volume = volume > CDDA_VOLUME_MAX ? CDDA_VOLUME_MAX : volume;
+    apply_volume();
 }
 
-u8 eris_cdda_music_current(void)
+u8 eris_cdda_music_current(void) { return m.want; }
+int eris_cdda_music_over(void) { return m.want && m.state == CDDA_STATE_OVER; }
+
+/* ------------------------------------------------------------- data reads */
+static u32 g_read_seq;
+
+/* A read begins while a command is in flight. (A program that brackets its reads never comes here.) */
+static void drain(void)
 {
-	return cdda_music.desired_track;
+    leave();
+    apply_volume();
+    if (m.busy) answered(finish());
+    m.halt = 0;
 }
 
-void eris_cdda_music_pump(void)
+void eris_cdda_before_read(void)
 {
-	u32 seq = eris_cdda_read_seq();
+    leave();
+    m.reading = 1;
+    apply_volume();
+    if (m.busy) answered(finish());                 /* one command at a time: the read waits for a seek on its way */
+    m.halt = 0;                                     /* the read itself stops the music */
+}
 
-	/* Silence (requested, or latched by pause): keep retrying the stop for a
-	 * few frames, since a DA issued while the bus is still settling from a
-	 * read can be dropped. */
-	if (cdda_music.desired_track == CDDA_TRACK_NONE || cdda_music.paused) {
-		cdda_apply_volume(0);
-		if (cdda_music.active_track != CDDA_TRACK_NONE || cdda_music.stop_frames) {
-			eris_cdda_stop();
-			cdda_music.active_track = CDDA_TRACK_NONE;
-			cdda_music.active_seq   = seq;
-			if (cdda_music.stop_frames)
-				cdda_music.stop_frames--;
-		}
-		cdda_music.play_pending  = 0;
-		cdda_music.play_retries  = 0;
-		cdda_music.bound_pending = 0;
-		cdda_music.last_read_seq = seq;
-		return;
-	}
+void eris_cdda_notify_cd_read(void)
+{
+    g_read_seq++;
+    if (!m.reading) leave();                        /* (without before_read: the place of the last pump) */
+    m.halt = 0;
+    m.reading = 0;
+    m.quiet = 1;
+}
 
-	/* Muted only while a REFUSED play is still being re-issued, so the track
-	 * is never heard restarting -- see CDDA_PLAY_RETRIES. */
-	cdda_apply_volume(cdda_music.play_pending ? 0 : cdda_music.volume);
+u32 eris_cdda_read_seq(void) { return g_read_seq; }
 
-	/* A data load landed this frame and has stopped the audio engine. Wait for
-	 * the bus to go quiet before restarting so we don't fight a multi-sector
-	 * read, and so the play does not land while the drive is still settling. */
-	if (seq != cdda_music.last_read_seq) {
-		cdda_music.last_read_seq = seq;
-		cdda_music.quiet_frames  = 0;
-		return;
-	}
-	if (cdda_music.quiet_frames < CDDA_SETTLE_FRAMES) {
-		cdda_music.quiet_frames++;
-		return;
-	}
+/* ------------------------------------------------------ the blocking calls */
+int eris_cdda_play(u8 start_track, u8 end_track, u8 mode)
+{
+    int starts, n, st;
 
-	/* (Re)issue when the track or mode changed, or when a read has interrupted
-	 * playback since we last issued it (active_seq lags the read seq).
-	 *
-	 * Only the D8 goes out here. The D9 that bounds the track is owed, not
-	 * sent: issuing it in the same breath is what put it in the middle of the
-	 * D8's seek and got it refused (see cdda_start_at()). It is spread over
-	 * the following frames by the bound_pending arm below, where being refused
-	 * is free. */
-	if (cdda_music.desired_track != cdda_music.active_track ||
-	    cdda_music.desired_loop  != cdda_music.active_loop  ||
-	    seq != cdda_music.active_seq) {
-		int ok = cdda_start_at(cdda_music.desired_track);
+    if (start_track == 0 || end_track == 0 || start_track > 99 || end_track > 99) { eris_cdda_stop(); return 0; }
+    if (end_track <= start_track) end_track = (u8)(start_track + 1);     /* (heard by programs that passed the same track twice) */
+    take_over();
+    for (starts = 0; starts < 2; starts++) {
+        audio(0xD8, 0, start_track, 0);
+        st = m.busy ? finish() : NO_ANSWER;         /* here when the head is */
+        for (n = 0; !st && n < D9_TRIES; n++) {
+            audio(0xD9, mode, end_track, -2);
+            st = m.busy ? finish() : NO_ANSWER;
+            if (!st) { m.halt = 0; return 1; }
+            if (st == NO_ANSWER) break;
+            st = 0;
+            rest(SPACING);
+        }
+        if (m.wake && !get_ready()) break;
+        rest(SPACING);
+    }
+    return 0;
+}
 
-		cdda_music.active_track = cdda_music.desired_track;
-		cdda_music.active_loop  = cdda_music.desired_loop;
-		cdda_music.active_seq   = seq;
-		cdda_music.stop_frames  = 0;
+void eris_cdda_stop(void)
+{
+    take_over();
+    (void)quick(0xDA, 0, 0);
+}
 
-		if (ok) {
-			/* The drive took it, so the track is playing. Come up to
-			 * volume on this very frame and start owing the D9. */
-			cdda_music.play_pending  = 0;
-			cdda_music.play_retries  = 0;
-			cdda_music.bound_pending = 1;
-			cdda_music.bound_retries = CDDA_BOUND_RETRIES;
-			cdda_music.bound_wait    = CDDA_BOUND_SPACING;
-			cdda_apply_volume(cdda_music.volume);
-		} else {
-			/* Refused. Stay muted until one is accepted so the track
-			 * is never heard restarting. */
-			cdda_music.play_pending  = 1;
-			cdda_music.play_retries  = CDDA_PLAY_RETRIES;
-			cdda_music.play_wait     = CDDA_PLAY_RETRY_SPACING;
-			cdda_music.bound_pending = 0;
-			cdda_apply_volume(0);
-		}
-		return;
-	}
-
-	/* Nothing changed and the bus is quiet -- re-issue a play the drive
-	 * refused, so it still starts the track instead of leaving the level
-	 * silent until the next music change. */
-	if (cdda_music.play_pending) {
-		if (!cdda_music.play_retries) {
-			/* Budget spent. Unmute anyway: the drive may well be
-			 * playing and simply not have answered, and a silent level
-			 * is the worse of the two ways to be wrong. */
-			cdda_music.play_pending = 0;
-			return;
-		}
-		if (cdda_music.play_wait) {
-			cdda_music.play_wait--;
-			return;
-		}
-		if (cdda_start_at(cdda_music.desired_track)) {
-			cdda_music.play_pending  = 0;
-			cdda_music.play_retries  = 0;
-			cdda_music.bound_pending = 1;
-			cdda_music.bound_retries = CDDA_BOUND_RETRIES;
-			cdda_music.bound_wait    = CDDA_BOUND_SPACING;
-		} else {
-			cdda_music.play_wait = CDDA_PLAY_RETRY_SPACING;
-			cdda_music.play_retries--;
-		}
-		cdda_music.active_seq = seq;
-		return;
-	}
-
-	/* Audio is running unbounded (D8 alone plays to the end of the disc).
-	 * Land the D9 that turns it into [n, n+1) with the requested repeat mode.
-	 *
-	 * D9 takes an exclusive end position, so one track plays as [n, n+1).
-	 * active_seq is NOT touched: this is not a fresh play, and stamping it
-	 * here would mask a data read that landed on the same frame. */
-	if (cdda_music.bound_pending) {
-		if (cdda_music.bound_wait) {
-			cdda_music.bound_wait--;
-			return;
-		}
-		if (cdda_end_at((u8)(cdda_music.desired_track + 1u),
-		                cdda_music.desired_loop) ||
-		    !--cdda_music.bound_retries) {
-			cdda_music.bound_pending = 0;
-		} else {
-			cdda_music.bound_wait = CDDA_BOUND_SPACING;
-		}
-	}
+void eris_cdda_set_volume(u8 left, u8 right)
+{
+    cdda_set_volume(left, right);
+    m.applied = -1;                                 /* the manager's next pump sets its own */
 }

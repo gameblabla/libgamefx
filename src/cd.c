@@ -138,9 +138,15 @@ void eris_cd_get_diag(int *path, int *phase, int *status, int *attempts)
  * Only the timer enable bit is touched; period/IRQ-select bits are preserved
  * verbatim, so a caller's millisecond clock just pauses for the width of one
  * CD operation. */
+void (*eris_cd_pending)(void) = 0;   /* set by cdda.c while one of its commands waits for the drive's answer */
+
 static u16 cd_timer_guard_begin(void)
 {
-	u16 cr = timer_read_control();
+	u16 cr;
+
+	if (eris_cd_pending)
+		eris_cd_pending();  /* one command at a time: takes that answer first */
+	cr = timer_read_control();
 	if (cr & 1)
 		timer_write_control(cr & ~1);
 	return cr;

@@ -45,6 +45,23 @@ Each one is a test on the bench disc (libpcfx fails all five, libgamefx passes t
 | `crt0` | `movea 0x8001` sign-extends to 0xFFFF8001: the start-up cache clear cleared nothing | `ori` |
 | `crt0` | left the RAINBOW transfer of the BIOS start-up screen running (a cartridge boot does not stop it; it takes most of KRAM's bandwidth) | KING register 0x40 = 0 at start-up |
 
+### CD-DA (`eris/cdda.h`), 2026-12-28
+
+libpcfx's player sent `D8` with PLAY = 1 and `D9` behind it and waited for the drive inside `eris_cdda_music_pump`. It is now the method of Rusty,
+Z-Fighter and FE_game: `D8` seek and pause, its answer, `D9` (repeated alone when refused), one `DD`; positions from the disc's TOC. The pump sends one
+command or looks once for its answer. In pcfxemu, on the same program, a track change held the frame loop for 10 to 17 fields before (up to 65 with a
+CD-R's seek times), now for none (2 or 3 with a CD-R's). This version has not run on a console; the three games' own drivers have.
+
+Programs written for the old functions build and run unchanged. What differs:
+
+- `CDDA_MODE_NORMAL` is 3 (stereo, once). It was 1, which the drive's manual gives as "left channel only".
+- A data read no longer restarts the track: the music goes on from where it was.
+- `eris_cdda_play` returns 0 also when the drive did not answer, and returns when the track plays, which can take seconds.
+- `eris_cdda_music_init` reads the TOC and returns 1 or 0 (it returned nothing).
+- `eris_cd_read*` take the answer of a music command in flight first. A program that reads with its own `eris_scsi_command` calls `eris_cdda_before_read()`.
+- New: `eris_cdda_music_pump_fields`, `eris_cdda_music_over`, `eris_cdda_first_track`, `_last_track`, `_data_track`, `_track_lba`, `eris_cdda_music_debug`.
+- `cdda.o` is 5.4 KB of code (1.4 before); it is linked only into programs that use it.
+
 ### Speed
 
 Measured by `pcfx/tools/gfxbench.sh` (pcfxemu, the hardware-fitted timing model; ns per operation, the disc rows in ms, the drive kept
