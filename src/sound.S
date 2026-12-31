@@ -69,10 +69,13 @@ _psg_set_lfo_freq:
 	out.b	r6, 0x110[r0]
 	jmp	[lp]
 
+/* R09 is port 0x112 (R00-R09 are 0x100-0x112; 0x114 is no register). Its bit 7
+ * does not switch the LFO on: it holds channel 2 at address 0 of its wave. */
 _psg_set_lfo_control:
-	shl	7, r6
-	or	r7, r6
-	out.b	r6, 0x114[r0]
+	cmp	0, r6
+	bne	1f
+	mov	0, r7
+1:	out.b	r7, 0x112[r0]
 	jmp	[lp]
 
 /*****************************************************************************

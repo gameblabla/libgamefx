@@ -84,16 +84,27 @@ void psg_set_noise(u8 freq, u8 enabled);
 
 /* Set LFO frequency.
  *
- * freq: The LFO's new frequency value. Influence is not simple; see
- *             hardware documentation.
+ * freq: How many times slower channel 2 steps through its wave while the LFO
+ *             is on (1 ~ 255; the manual forbids 0). A whole wave takes
+ *             n = 3580000 / 32 / (channel 2's frequency * freq) Hz.
  */
 void psg_set_lfo_freq(u8 freq);
 
 /* Set LFO controls.
  *
- * on:   Whether the LFO is enabled or not.
- * ctrl: LFO control. Influence is not simple; see hardware
- *             documentation.
+ * The LFO adds channel 2's wave (16 is no change, 0 is -16, 31 is +15) to
+ * channel 1's frequency setting. Both channels have to be on; set channel 2's
+ * volume to 0 so it is not heard itself.
+ *
+ * This is undefined after a reset, and can hold channel 2 still. A program
+ * that plays tones on channel 2 has to call psg_set_lfo_control(0, 0) first,
+ * before it writes channel 2's wave.
+ *
+ * on:   Whether the LFO is enabled or not. When it is not, channel 2 is an
+ *             ordinary tone channel and ctrl is ignored.
+ * ctrl: Depth: 1 adds the wave as it is, 2 adds it times 4, 3 times 16.
+ *             Plus 0x80 to hold channel 2 at the start of its wave, which
+ *             stops the modulation there; without it, it starts again.
  */
 void psg_set_lfo_control(int on, int ctrl);
 
