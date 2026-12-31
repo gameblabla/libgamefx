@@ -23,7 +23,7 @@ void eris_cd_reset(void);
 /*! \brief Bus resets so far, by eris_cd_reset() or by a read whose drive kept the bus.
  *
  * The eris_cd_read* functions reset a drive that holds the bus for more than 8 s after a failed attempt (nothing else frees it), then wait until it is
- * ready. A reset undoes SET STOP-TIME and stops CD-DA; the music manager (eris/cdda.h) watches this count. */
+ * ready, and they reset it after every third failed try (a sector that will not be read: only that helps). A reset undoes SET STOP-TIME and stops CD-DA; the music manager (eris/cdda.h) watches this count. */
 extern u32 eris_cd_resets;
 
 /*! \brief Drive the SCSI bus back to BUS FREE, consuming a pending STATUS and
@@ -251,7 +251,8 @@ int eris_cd_read_hudson_blk(u32 lba, u8 *buf, u32 size, u32 block, u32 scratch_k
  * default 40). A caller probing whether a transfer MODE works at all on the
  * running hardware (KING DMA vs CPU-PIO fallback) wants a handful of fast
  * failures before switching modes, not the full marginal-media budget; set a
- * small cap for the probe, then restore the default for normal reads. */
+ * small cap for the probe, then restore the default for normal reads.
+ * The waits between tries are 1, 8, 15, 15, then 30 fields. */
 void eris_cd_set_attempts(int attempts);
 
 /*! \brief Which read path recorded the last failure diagnostics. */

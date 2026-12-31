@@ -50,14 +50,6 @@ Copyright (C) 2011              Alex Marshall "trap15" <trap15@raidenii.net>
 #define CD_SPIN_QUICK      0x20000
 #define CD_SPIN_LONG       0x200000
 
-/* Inter-retry busy-wait.  A retry only happens when the drive was NOT ready
- * (STATUS/UNIT ATTENTION/BUS FREE instead of DATA IN) -- typically the drive is
- * still spinning up after a reset -- so wait a generous ~0.3s before re-issuing
- * READ, giving it time to come ready.  Reads that hit a ready drive succeed on
- * attempt 0 and never pay this.  This value (validated on real hardware via the
- * cdtest harness's robust_read) is what makes the retry-past-UA path succeed;
- * a ~1ms settle hammered the still-spinning drive and every attempt failed. */
-#define CD_DELAY_RETRY     0x300000
 
 /* Local (negative) results from cd_wait_status(); real SCSI status bytes
  * are always >= 0. */
@@ -69,11 +61,7 @@ Copyright (C) 2011              Alex Marshall "trap15" <trap15@raidenii.net>
  * hardware photo distinguishes "the drive refused" from "the engine lied". */
 #define CD_ST_NO_DATA      (-9)
 
-static void cd_delay(u32 loops)
-{
-	volatile u32 n = loops;
-	while (n--) { }
-}
+static void cd_before_retry(int attempt);
 
 /* See eris/cd.h. Fires once per retried attempt so a caller can animate a
  * loading indicator instead of leaving the screen looking dead during a long
@@ -269,11 +257,48 @@ static u32 cd_fields(u32 *line)
 
 u32 eris_cd_resets = 0;
 
+static void cd_rest(u32 count)
+{
+	u32 line = 0, fields = 0;
+
+	(void)cd_fields(&line);
+	while (fields < count)
+		fields += cd_fields(&line);
+}
+
+/* After a bus reset the drive takes TEST UNIT READY until it is good (the first answer is UNIT ATTENTION). */
+static void cd_reset_and_wait(void)
+{
+	static u8 ready[6] = { 0 };
+	u32 fields;
+
+	eris_cd_reset();
+	for (fields = 0; fields < CD_READY_FIELDS; fields += 6) {
+		cd_rest(6);
+		if (eris_scsi_command(ready, 6) == 6 && cd_wait_status(CD_SPIN_LONG) == SCSI_STATUS_GOOD)
+			return;
+		cd_drain(CD_SPIN_QUICK);
+	}
+}
+
+/* Between two tries of a read, after Rusty's cd_read (confirmed on a console): a refused read is asked again almost at once, and longer only
+ * when it keeps failing. After every third failure the bus is reset: for a sector that will not be read only that helps. */
+static void cd_before_retry(int attempt)
+{
+	static const u8 REST[] = { 1, 8, 15, 15, 30 };	/* fields */
+	static u32 resets_seen;
+	int failed = attempt - 1;
+
+	cd_rest(REST[failed < 4 ? failed : 4]);
+	if (failed % 3 == 2 && resets_seen == eris_cd_resets)	/* (not when this try has had its reset already) */
+		cd_reset_and_wait();
+	resets_seen = eris_cd_resets;
+}
+
 /* Leaves the bus free. A drive that stops answering keeps BSY for good and every later command fails, on a console too: only a bus reset frees it.
  * After one the drive takes TEST UNIT READY until it is good (the first answer is UNIT ATTENTION). */
 static void cd_drain_to_bus_free(void)
 {
-	static u8 ready[6] = { 0 };
 	u32 line = 0, fields = 0;
 
 	cd_drain(CD_SPIN_QUICK);
@@ -286,16 +311,7 @@ static void cd_drain_to_bus_free(void)
 	}
 	if (!(cd_bus() & 0x40u))
 		return;
-	eris_cd_reset();
-	for (fields = 0; fields < CD_READY_FIELDS; ) {
-		u32 wait = 0;
-		while (wait < 6)
-			wait += cd_fields(&line);
-		fields += wait;
-		if (eris_scsi_command(ready, 6) == 6 && cd_wait_status(CD_SPIN_LONG) == SCSI_STATUS_GOOD)
-			return;
-		cd_drain(CD_SPIN_QUICK);
-	}
+	cd_reset_and_wait();
 }
 
 static void cd_build_read10(u8 *cdb, u32 lba, u32 blocks)
@@ -467,12 +483,11 @@ static int cd_read_kram_c0(u32 lba, u32 kram_addr, u32 blocks, int path)
 
 	tcr = cd_timer_guard_begin();
 
-	/* Simple retry model (validated on real hardware, cdtest harness):
-	 * (re)issue READ; if the drive answers with STATUS instead of DATA IN
+	/* (re)issue READ; if the drive answers with STATUS instead of DATA IN
 	 * (power-on UNIT ATTENTION / CHECK CONDITION), consume it to clear the
-	 * condition and retry.  No REQUEST SENSE / abort / bus reset -- those
-	 * wedge or fail the real PC-FX CPU.  The KING SCSI-DMA engine must
-	 * already be routed to the target KRAM page by the caller. */
+	 * condition and retry: cd_before_retry says when, and when the bus is
+	 * reset.  The KING SCSI-DMA engine must already be routed to the target
+	 * KRAM page by the caller. */
 	for (attempt = 0; attempt < cd_max_attempts; attempt++) {
 		u32 spins;
 		scsi_phase ph = SCSI_PHASE_ILLEGAL;
@@ -482,7 +497,7 @@ static int cd_read_kram_c0(u32 lba, u32 kram_addr, u32 blocks, int path)
 		if (attempt > 0) {
 			if (eris_cd_retry_hook)
 				eris_cd_retry_hook();
-			cd_delay(CD_DELAY_RETRY);
+			cd_before_retry(attempt);
 		}
 
 		if (eris_scsi_command(cdb, 10) != 10) {
@@ -660,7 +675,7 @@ int eris_cd_read_kram_bounded(u32 lba, u32 kram_addr, u32 size, u32 chunk_bytes)
 		if (attempt > 0) {
 			if (eris_cd_retry_hook)
 				eris_cd_retry_hook();
-			cd_delay(CD_DELAY_RETRY);
+			cd_before_retry(attempt);
 		}
 
 		if (eris_scsi_command(cdb, 10) != 10) {
@@ -831,7 +846,7 @@ int eris_cd_read_kram_retail(u32 lba, u32 kram_addr, u32 size, u32 chunk_bytes)
 		if (attempt > 0) {
 			if (eris_cd_retry_hook)
 				eris_cd_retry_hook();
-			cd_delay(CD_DELAY_RETRY);
+			cd_before_retry(attempt);
 		}
 
 		if (eris_scsi_command(cdb, 10) != 10) {
@@ -1047,7 +1062,7 @@ int eris_cd_read_hudson_blk(u32 lba, u8 *buf, u32 size, u32 block, u32 scratch, 
 		if (attempt > 0) {
 			if (eris_cd_retry_hook)
 				eris_cd_retry_hook();
-			cd_delay(CD_DELAY_RETRY);
+			cd_before_retry(attempt);
 		}
 		if (eris_scsi_command(cdb, 10) != 10) {
 			cd_drain_to_bus_free();
@@ -1184,7 +1199,7 @@ u32 eris_cd_read(u32 lba, u8 *buf, u32 size)
 		if (attempt > 0) {
 			if (eris_cd_retry_hook)
 				eris_cd_retry_hook();
-			cd_delay(CD_DELAY_RETRY);
+			cd_before_retry(attempt);
 		}
 
 		if (eris_scsi_command(cdb, 10) != 10) {
@@ -1258,7 +1273,7 @@ int eris_cd_read_kram_pio(u32 lba, u32 kram_addr, int incr, u32 size)
 		if (attempt > 0) {
 			if (eris_cd_retry_hook)
 				eris_cd_retry_hook();
-			cd_delay(CD_DELAY_RETRY);
+			cd_before_retry(attempt);
 		}
 
 		if (eris_scsi_command(cdb, 10) != 10) {
