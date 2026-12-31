@@ -10,8 +10,8 @@ Copyright (C) 2026              CD-DA playback support
 /*! \file
  * \brief High-level CD-DA (Red Book audio) playback.
  *
- * The music manager (eris_cdda_music_*) plays one track and never waits for the drive: a request is noted, and each pump sends one command or
- * looks once for its answer. A start is D8 (seek, stay paused), its answer, D9 (play; the drive loops by itself), DD (is it the right track?).
+ * The music manager (eris_cdda_music_*) plays one track and never waits for the drive: a request is noted, and each pump goes as far as the drive
+ * is ready with one command: its bytes go over in steps, its answer comes a piece at a time. A start is D8 (seek, stay paused), its answer, D9 (play; the drive loops by itself), DD (is it the right track?).
  *
  *     eris_cdda_music_init();                                  once: reads the disc's TOC
  *     eris_cdda_music_play(eris_cdda_first_track(), 1);
@@ -156,7 +156,7 @@ int eris_cdda_music_over(void);
 
 /*! \brief Service the music manager. Call once per frame, in every state of the program.
  *
- * Sends one command or looks once for its answer; it does not wait for the drive.
+ * Goes on with one command or its answer; it does not wait for the drive (a few display lines at most, a bus reset aside).
  *
  * \param fields A running count of video fields (59.94 a second): the place in the track and the time limits come from it.
  */

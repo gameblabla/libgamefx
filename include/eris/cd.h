@@ -20,6 +20,12 @@ Copyright (C) 2011              Alex Marshall "trap15" <trap15@raidenii.net>
  */
 void eris_cd_reset(void);
 
+/*! \brief Bus resets so far, by eris_cd_reset() or by a read whose drive kept the bus.
+ *
+ * The eris_cd_read* functions reset a drive that holds the bus for more than 8 s after a failed attempt (nothing else frees it), then wait until it is
+ * ready. A reset undoes SET STOP-TIME and stops CD-DA; the music manager (eris/cdda.h) watches this count. */
+extern u32 eris_cd_resets;
+
 /*! \brief Drive the SCSI bus back to BUS FREE, consuming a pending STATUS and
  * draining any DATA IN bytes still owed.
  *

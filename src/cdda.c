@@ -14,7 +14,8 @@
  *   2. Nothing is asked and nothing else is sent while the head is on its way.
  *   3. A refused D9 is sent again by itself. A new D8 would begin the seek again, and the next D9 would be refused too.
  *   4. Positions are M:S:F in BCD out of the disc's TOC; track numbers (BCD too: binary 10..15 are refused) are the way without a TOC.
- *   5. The music manager gives the drive a command's bytes at once and looks for the answer once per pump. (eris_scsi_command waits for it.)
+ *   5. The music manager never waits for the drive: a command's bytes go over in steps, its answer comes a piece at a time, and each pump goes as
+ *      far as the drive is ready. (eris_scsi_command waits for it.)
  *   6. Interrupts are off for one KING register pair at a time, never for a wait.
  *   7. A command given up on leaves the bus free, or every later one fails, data reads as well.
  *
@@ -37,7 +38,7 @@
 #define ASK_EVERY   600         /* a DD costs a console up to a field: ask rarely */
 #define ASK_END     150         /* and not near the end of a track played once: the drive may hang on the question */
 #define READY_LIMIT 600         /* after a reset, until the drive has the disc again */
-#define MAX_RESETS    4
+#define MAX_RESETS    4         /* in a row: a drive that no reset brings back is left alone */
 
 volatile struct eris_cdda_debug eris_cdda_dbg;      /* not static: tests find it in RAM by its name */
 const volatile struct eris_cdda_debug *eris_cdda_music_debug(void) { return &eris_cdda_dbg; }
@@ -52,6 +53,9 @@ const volatile struct eris_cdda_debug *eris_cdda_music_debug(void) { return &eri
 #define STATUS     0x0C
 #define MESSAGE_IN 0x1C
 #define SPINS      0x20000u
+#define SHORT      48               /* looks at the bus for what comes at once, between two bytes */
+#define HAND_FIELDS  30             /* a drive that does not take a command in that time will not */
+#define HAND_STALLS  8
 #define NO_ANSWER  0xFF
 
 static unsigned bus(void)
@@ -81,37 +85,6 @@ static int bus_wait(unsigned mask, unsigned want)
 
 static void lines_off(void) { kreg(1, 0); kreg(3, 0); }
 
-/* Selects the drive and gives it the command's bytes: 1 = sent. It does not wait for the answer. */
-static int hand_over(const u8 *cdb)
-{
-    const int length = cdb[0] < 0x20 ? 6 : 10;
-    volatile int settle;
-    int sent = 0;
-
-    if (!bus_wait(BSY | SEL, 0)) return 0;          /* never into the end of the last command */
-    kreg(3, 0);
-    kreg(0, 0x84);                                  /* our id and the drive's */
-    kreg(1, 1);
-    for (settle = 0; settle < 8; settle++) { }
-    kreg(1, 5);                                     /* SEL */
-    if (bus_wait(BSY, BSY)) {
-        kreg(1, 0);
-        if (bus_wait(REQ, REQ) && (bus() & PHASE) == COMMAND) {
-            kreg(3, 2);
-            for (; sent < length; sent++) {
-                if (!bus_wait(REQ, REQ) || (bus() & PHASE) != COMMAND) break;
-                kreg(0, cdb[sent]);
-                kreg(1, 1);
-                kreg(1, 0x11);                      /* ACK */
-                if (!bus_wait(REQ, 0)) break;
-                kreg(1, 1);
-            }
-        }
-    }
-    lines_off();
-    return sent == length;
-}
-
 /* One byte from the drive: 1 = here it is, 0 = it offers another phase, -1 = nothing. */
 static int byte_in(unsigned phase, u8 *byte)
 {
@@ -140,6 +113,7 @@ static int byte_in(unsigned phase, u8 *byte)
 }
 
 /* ------------------------------------------------------------- one command */
+enum { HAND_FREE, HAND_SELECT, HAND_BYTES };
 static struct {
     u8 want, loop, paused, volume;  /* what the game asked for; want 0 = nothing */
     u8 state;                       /* the drive, on the way to `want` */
@@ -156,9 +130,60 @@ static struct {
     u32 since;                      /* when the drive was first asked whether it is ready */
     u8 data[10];
     u32 got;
+    u8 cdb[10], hand, at, stalls;   /* the command on its way to the drive */
+    u8 stuck;                       /* bus resets with no good answer since */
+    u32 resets_seen;                /* eris_cd_resets */
 } m;
 
 static int before(u32 field) { return (s32)(m.now - field) < 0; }
+
+/* Selects the drive and gives it the command's bytes, as far as it goes without waiting: the drive takes some 80 display lines from the selection to
+ * the first byte (up to 13 ms while it plays), and a game has no time for that in a frame. A handshake stands still as long as one likes, so the next
+ * call goes on where this one stopped. 1 = the drive has the command, 0 = not yet, -1 = it does not take it. */
+static int soon(unsigned mask, unsigned want)       /* what comes at once, between two bytes */
+{
+    int n;
+    for (n = SHORT; n; n--)
+        if ((bus() & mask) == want) return 1;
+    return 0;
+}
+static int hand_on(void)
+{
+    const int length = m.cdb[0] < 0x20 ? 6 : 10;
+    volatile int settle;
+
+    if (m.hand == HAND_FREE) {
+        if (!soon(BSY | SEL, 0)) goto wait;         /* never into the end of the last command */
+        kreg(3, 0);
+        kreg(0, 0x84);                              /* our id and the drive's */
+        kreg(1, 1);
+        for (settle = 0; settle < 8; settle++) { }
+        kreg(1, 5);                                 /* SEL */
+        m.hand = HAND_SELECT;
+    }
+    if (m.hand == HAND_SELECT) {
+        if (!soon(BSY, BSY)) goto wait;
+        kreg(1, 0);
+        m.hand = HAND_BYTES;
+    }
+    for (; m.at < length; m.at++) {
+        if (!soon(REQ, REQ)) goto wait;
+        if ((bus() & PHASE) != COMMAND) goto refused;
+        if (!m.at) kreg(3, 2);
+        kreg(0, m.cdb[m.at]);                       /* the byte, then ACK */
+        kreg(1, 1);
+        kreg(1, 0x11);
+        if (!bus_wait(REQ, 0)) goto refused;
+        kreg(1, 1);
+    }
+    lines_off();
+    return 1;
+wait:                                               /* (both: a program that did not pump for a while has not used up the drive's time) */
+    if (m.now - m.sent <= HAND_FIELDS || ++m.stalls < HAND_STALLS) return 0;
+refused:
+    lines_off();
+    return -1;
+}
 
 /* Leaves the bus free. A drive that holds on to it after that lets go only on a reset. */
 static void let_go(void)
@@ -170,8 +195,10 @@ static void let_go(void)
         if ((phase != DATA_IN && phase != STATUS && phase != MESSAGE_IN) || byte_in(phase, &b) < 0) break;
     }
     lines_off();
-    if ((bus() & BSY) && eris_cdda_dbg.resets < MAX_RESETS) {
+    if ((bus() & BSY) && m.stuck < MAX_RESETS) {
         eris_cd_reset();
+        m.resets_seen = eris_cd_resets;
+        m.stuck++;
         eris_cdda_dbg.resets++;
         m.wake = m.stop_time = 1;                   /* a reset undoes SET STOP-TIME */
     }
@@ -182,8 +209,12 @@ static void drain(void);
 
 static int send(const u8 *cdb)
 {
+    int i, r;
     m.op = cdb[0]; m.stale = 0; m.got = 0; m.sent = m.now;
-    m.busy = (u8)hand_over(cdb);
+    for (i = 0; i < 10; i++) m.cdb[i] = cdb[i];
+    m.hand = HAND_FREE; m.at = m.stalls = 0;
+    r = hand_on();
+    m.busy = (u8)(r > 0 ? 1 : r ? 0 : 2);
     if (m.busy) eris_cd_pending = drain; else let_go();
     return m.busy;
 }
@@ -191,21 +222,38 @@ static int send(const u8 *cdb)
 /* The status of the command in flight (0 = good), -1 = no answer yet, NO_ANSWER = given up. */
 static int poll(void)
 {
-    const unsigned lines = bus();
+    unsigned lines;
     int st = -1;
     u8 b, msg;
 
-    if (!(lines & BSY)) st = NO_ANSWER;
-    else if (lines & REQ) {
-        while (byte_in(DATA_IN, &b) == 1)
-            if (m.got < sizeof m.data) m.data[m.got++] = b;
+    if (m.busy == 2) {                              /* still on its way to the drive */
+        const int r = hand_on();
+        if (!r) return -1;
+        if (r > 0) { m.busy = 1; return -1; }
         st = NO_ANSWER;
-        if (byte_in(STATUS, &b) == 1 && byte_in(MESSAGE_IN, &msg) == 1 && bus_wait(BSY | SEL, 0)) st = b;
-        kreg(3, 0);
-    } else if (m.now - m.sent > (m.op == 0xD8 || m.op == 0xD9 ? SEEK_LIMIT : QUICK_LIMIT)) st = NO_ANSWER;
+    } else {
+        lines = bus();
+        if (!(lines & BSY)) st = NO_ANSWER;
+        else if (lines & REQ) {
+            /* what it has now: behind the last byte the status is 150 display lines away */
+            while ((lines & (REQ | PHASE)) == (REQ | DATA_IN)) {
+                if (byte_in(DATA_IN, &b) != 1) { st = NO_ANSWER; break; }
+                if (m.got < sizeof m.data) m.data[m.got++] = b;
+                (void)soon(REQ, REQ);
+                lines = bus();
+            }
+            if (st < 0 && (lines & REQ) && (lines & PHASE) != DATA_IN) {
+                st = NO_ANSWER;
+                if (byte_in(STATUS, &b) == 1 && byte_in(MESSAGE_IN, &msg) == 1 && bus_wait(BSY | SEL, 0)) st = b;
+                kreg(3, 0);
+            }
+        }
+        if (st < 0 && m.now - m.sent > (m.op == 0xD8 || m.op == 0xD9 ? SEEK_LIMIT : QUICK_LIMIT)) st = NO_ANSWER;
+    }
     if (st >= 0) {
         m.busy = 0;
         eris_cd_pending = 0;
+        if (!st) m.stuck = 0;
         if (st == NO_ANSWER) let_go();
     }
     return st;
@@ -443,6 +491,10 @@ static void step(void)                              /* takes an answer, or sends
 void eris_cdda_music_pump_fields(u32 fields)
 {
     m.now = fields;
+    if (m.resets_seen != eris_cd_resets) {          /* reset by a data read (cd.c) or by the program */
+        m.resets_seen = eris_cd_resets;
+        m.wake = m.stop_time = 1;
+    }
     if (m.reading) return;                          /* the bus belongs to the read */
     if (m.quiet) { m.quiet = 0; m.next = m.now + QUIET; }
     step();

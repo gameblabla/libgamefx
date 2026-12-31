@@ -235,9 +235,8 @@ static int cd_wait_status(u32 spins)
  * count-bounded DMA), while eris_cd_read_kram's old recovery hung then failed.
  * A marginal-media read now simply fails (returns 0) after CD_READ_ATTEMPTS
  * instead of hanging -- a recoverable outcome for the caller, unlike a wedge. */
-static void cd_drain_to_bus_free(void)
+static void cd_drain(u32 spins)
 {
-	u32 spins = CD_SPIN_QUICK;
 	while (spins--) {
 		scsi_phase ph = eris_scsi_get_phase();
 		if (ph == SCSI_PHASE_STATUS)
@@ -248,6 +247,54 @@ static void cd_drain_to_bus_free(void)
 			eris_scsi_eat_data_in();	/* bounded (scsi.S) */
 		else if (ph == SCSI_PHASE_MESSAGE_IN)
 			cd_take_message();
+	}
+}
+
+/* Fields gone by, counted by the raster counter (port 0x300, read until two reads agree): a clock that runs while the timer is stopped. */
+static u32 cd_fields(u32 *line)
+{
+	u16 a, b;
+	u32 now, passed;
+	do {
+		__asm__ volatile ("in.h 0x300[r0], %0\n\tin.h 0x300[r0], %1" : "=&r"(a), "=&r"(b));
+	} while ((a ^ b) & 0x3FE0);
+	now = (a >> 5) & 0x1FF;
+	passed = now < *line;
+	*line = now;
+	return passed;
+}
+
+#define CD_HOLD_FIELDS  480	/* a drive that still has the bus after this is hung (its slowest answer, a bad sector's: ~4.5 s) */
+#define CD_READY_FIELDS 600	/* after a reset, until the drive has the disc again */
+
+u32 eris_cd_resets = 0;
+
+/* Leaves the bus free. A drive that stops answering keeps BSY for good and every later command fails, on a console too: only a bus reset frees it.
+ * After one the drive takes TEST UNIT READY until it is good (the first answer is UNIT ATTENTION). */
+static void cd_drain_to_bus_free(void)
+{
+	static u8 ready[6] = { 0 };
+	u32 line = 0, fields = 0;
+
+	cd_drain(CD_SPIN_QUICK);
+	if (!(cd_bus() & 0x40u))
+		return;
+	(void)cd_fields(&line);
+	while ((cd_bus() & 0x40u) && fields < CD_HOLD_FIELDS) {
+		cd_drain(64);
+		fields += cd_fields(&line);
+	}
+	if (!(cd_bus() & 0x40u))
+		return;
+	eris_cd_reset();
+	for (fields = 0; fields < CD_READY_FIELDS; ) {
+		u32 wait = 0;
+		while (wait < 6)
+			wait += cd_fields(&line);
+		fields += wait;
+		if (eris_scsi_command(ready, 6) == 6 && cd_wait_status(CD_SPIN_LONG) == SCSI_STATUS_GOOD)
+			return;
+		cd_drain(CD_SPIN_QUICK);
 	}
 }
 
@@ -267,6 +314,7 @@ static void cd_build_read10(u8 *cdb, u32 lba, u32 blocks)
 
 void eris_cd_reset(void)
 {
+	eris_cd_resets++;
 	eris_scsi_reset();
 }
 
